@@ -1,0 +1,64 @@
+--- a/drivers/platform/x86/intel/int3472/discrete.c
++++ b/drivers/platform/x86/intel/int3472/discrete.c
+@@ -221,6 +221,18 @@
+ 		break;
+ 	case INT3472_GPIO_TYPE_POWER_ENABLE:
+ 		*con_id = "avdd";
++		*gpio_flags = GPIO_ACTIVE_HIGH;
++		break;
++	case INT3472_GPIO_TYPE_DOVDD:
++		*con_id = "dovdd";
++		*gpio_flags = GPIO_ACTIVE_HIGH;
++		break;
++	case INT3472_GPIO_TYPE_AVDD:
++		*con_id = "avdd";
++		*gpio_flags = GPIO_ACTIVE_HIGH;
++		break;
++	case INT3472_GPIO_TYPE_DVDD:
++		*con_id = "dvdd";
+ 		*gpio_flags = GPIO_ACTIVE_HIGH;
+ 		break;
+ 	case INT3472_GPIO_TYPE_HANDSHAKE:
+@@ -332,6 +344,9 @@
+ 	case INT3472_GPIO_TYPE_CLK_ENABLE:
+ 	case INT3472_GPIO_TYPE_PRIVACY_LED:
+ 	case INT3472_GPIO_TYPE_POWER_ENABLE:
++	case INT3472_GPIO_TYPE_DOVDD:
++	case INT3472_GPIO_TYPE_AVDD:
++	case INT3472_GPIO_TYPE_DVDD:
+ 	case INT3472_GPIO_TYPE_HANDSHAKE:
+ 		gpio = skl_int3472_gpiod_get_from_temp_lookup(int3472, agpio, con_id, gpio_flags);
+ 		if (IS_ERR(gpio)) {
+@@ -356,6 +371,9 @@
+ 		case INT3472_GPIO_TYPE_POWER_ENABLE:
+ 			second_sensor = int3472->quirks.avdd_second_sensor;
+ 			fallthrough;
++		case INT3472_GPIO_TYPE_DOVDD:
++		case INT3472_GPIO_TYPE_AVDD:
++		case INT3472_GPIO_TYPE_DVDD:
+ 		case INT3472_GPIO_TYPE_HANDSHAKE:
+ 			ret = skl_int3472_register_regulator(int3472, gpio, enable_time_us,
+ 							     con_id, second_sensor);
+--- a/drivers/platform/x86/intel/int3472/int3472.h
++++ b/drivers/platform/x86/intel/int3472/int3472.h
+@@ -26,6 +26,9 @@
+ #define INT3472_GPIO_TYPE_POWER_ENABLE				0x0b
+ #define INT3472_GPIO_TYPE_CLK_ENABLE				0x0c
+ #define INT3472_GPIO_TYPE_PRIVACY_LED				0x0d
++#define INT3472_GPIO_TYPE_DOVDD					0x0f
++#define INT3472_GPIO_TYPE_AVDD					0x10
++#define INT3472_GPIO_TYPE_DVDD					0x11
+ #define INT3472_GPIO_TYPE_HANDSHAKE				0x12
+ #define INT3472_GPIO_TYPE_HOTPLUG_DETECT			0x13
+ 
+@@ -33,8 +36,8 @@
+ #define INT3472_MAX_SENSOR_GPIOS				3
+ #define INT3472_MAX_REGULATORS					3
+ 
+-/* E.g. "avdd\0" */
+-#define GPIO_SUPPLY_NAME_LENGTH				5
++/* E.g. "dovdd\0" */
++#define GPIO_SUPPLY_NAME_LENGTH				6
+ /* 12 chars for acpi_dev_name() + "-", e.g. "ABCD1234:00-" */
+ #define GPIO_REGULATOR_NAME_LENGTH				(12 + GPIO_SUPPLY_NAME_LENGTH)
+ /* lower- and upper-case mapping */

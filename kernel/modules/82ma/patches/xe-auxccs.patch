@@ -1,0 +1,189 @@
+82MA Linux 6.18.21 xe backport, adapted for #68.
+1d5945d74b4d4c8dcc884ad7f0ccbb377d777443  Tvrtko Ursulin  drm/xe/xelp: Add AuxCCS invalidation to the indirect context workarounds
+Includes indirect-context callbacks from the same revision. Keep #68 per-job emitters.
+
+--- a/drivers/gpu/drm/xe/instructions/xe_mi_commands.h
++++ b/drivers/gpu/drm/xe/instructions/xe_mi_commands.h
+@@ -31,6 +31,13 @@
+ 
+ #define MI_BATCH_BUFFER_END		__MI_INSTR(0xA)
+ #define MI_TOPOLOGY_FILTER		__MI_INSTR(0xD)
++#define MI_SEMAPHORE_WAIT		(__MI_INSTR(0x1c) | XE_INSTR_NUM_DW(5))
++#define MI_SEMAPHORE_WAIT_TOKEN		(__MI_INSTR(0x1c) | XE_INSTR_NUM_DW(5)) /* XeLP+ */
++#define   MI_SEMAPHORE_REGISTER_POLL	REG_BIT(16)
++#define   MI_SEMAPHORE_POLL		REG_BIT(15)
++#define   MI_SEMAPHORE_CMP_OP_MASK	REG_GENMASK(14, 12)
++#define   MI_SEMAPHORE_SAD_EQ_SDD	REG_FIELD_PREP(MI_SEMAPHORE_CMP_OP_MASK, 4)
++
+ #define MI_FORCE_WAKEUP			__MI_INSTR(0x1D)
+ #define MI_MATH(n)			(__MI_INSTR(0x1A) | XE_INSTR_NUM_DW((n) + 1))
+ 
+--- a/drivers/gpu/drm/xe/xe_lrc.c
++++ b/drivers/gpu/drm/xe/xe_lrc.c
+@@ -27,6 +27,7 @@
+ #include "xe_map.h"
+ #include "xe_memirq.h"
+ #include "xe_mmio.h"
++#include "xe_ring_ops.h"
+ #include "xe_sriov.h"
+ #include "xe_trace_lrc.h"
+ #include "xe_vm.h"
+@@ -86,6 +87,9 @@
+ 
+ 	if (xe_configfs_get_ctx_restore_mid_bb(to_pci_dev(xe->drm.dev),
+ 					       class, NULL))
++		return true;
++
++	if (gt->ring_ops[class]->emit_aux_table_inv)
+ 		return true;
+ 
+ 	return false;
+@@ -1191,6 +1195,23 @@
+ 	return cmd - batch;
+ }
+ 
++static ssize_t setup_invalidate_auxccs_wa(struct xe_lrc *lrc,
++					  struct xe_hw_engine *hwe,
++					  u32 *batch, size_t max_len)
++{
++	struct xe_gt *gt = lrc->gt;
++	u32 *(*emit)(struct xe_gt *gt, u32 *cmd) =
++		gt->ring_ops[hwe->class]->emit_aux_table_inv;
++
++	if (!emit)
++		return 0;
++
++	if (xe_gt_WARN_ON(gt, max_len < 8))
++		return -ENOSPC;
++
++	return emit(gt, batch) - batch;
++}
++
+ struct bo_setup {
+ 	ssize_t (*setup)(struct xe_lrc *lrc, struct xe_hw_engine *hwe,
+ 			 u32 *batch, size_t max_size);
+@@ -1321,9 +1342,11 @@
+ {
+ 	static const struct bo_setup rcs_funcs[] = {
+ 		{ .setup = setup_timestamp_wa },
++		{ .setup = setup_invalidate_auxccs_wa },
+ 		{ .setup = setup_configfs_mid_ctx_restore_bb },
+ 	};
+ 	static const struct bo_setup xcs_funcs[] = {
++		{ .setup = setup_invalidate_auxccs_wa },
+ 		{ .setup = setup_configfs_mid_ctx_restore_bb },
+ 	};
+ 	struct bo_setup_state state = {
+--- a/drivers/gpu/drm/xe/xe_ring_ops.c
++++ b/drivers/gpu/drm/xe/xe_ring_ops.c
+@@ -50,6 +50,38 @@
+ 	return MI_ARB_CHECK | BIT(8) | state;
+ }
+ 
++static u32 *
++__emit_aux_table_inv(u32 *cmd, const struct xe_reg reg, u32 adj_offset)
++{
++	*cmd++ = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(1) |
++		 MI_LRI_MMIO_REMAP_EN;
++	*cmd++ = reg.addr + adj_offset;
++	*cmd++ = AUX_INV;
++	*cmd++ = MI_SEMAPHORE_WAIT_TOKEN | MI_SEMAPHORE_REGISTER_POLL |
++		 MI_SEMAPHORE_POLL | MI_SEMAPHORE_SAD_EQ_SDD;
++	*cmd++ = 0;
++	*cmd++ = reg.addr + adj_offset;
++	*cmd++ = 0;
++	*cmd++ = 0;
++
++	return cmd;
++}
++
++static u32 *emit_aux_table_inv_render_compute(struct xe_gt *gt, u32 *cmd)
++{
++	return __emit_aux_table_inv(cmd, CCS_AUX_INV, gt->mmio.adj_offset);
++}
++
++static u32 *emit_aux_table_inv_video_decode(struct xe_gt *gt, u32 *cmd)
++{
++	return __emit_aux_table_inv(cmd, VD0_AUX_INV, gt->mmio.adj_offset);
++}
++
++static u32 *emit_aux_table_inv_video_enhance(struct xe_gt *gt, u32 *cmd)
++{
++	return __emit_aux_table_inv(cmd, VE0_AUX_INV, gt->mmio.adj_offset);
++}
++
+ static int emit_aux_table_inv(struct xe_gt *gt, struct xe_reg reg,
+ 			      u32 *dw, int i)
+ {
+@@ -499,20 +531,47 @@
+ 	.emit_job = emit_job_gen12_render_compute,
+ };
+ 
++static const struct xe_ring_ops auxccs_ring_ops_gen12_video_decode = {
++	.emit_job = emit_job_gen12_video,
++	.emit_aux_table_inv = emit_aux_table_inv_video_decode,
++};
++
++static const struct xe_ring_ops auxccs_ring_ops_gen12_video_enhance = {
++	.emit_job = emit_job_gen12_video,
++	.emit_aux_table_inv = emit_aux_table_inv_video_enhance,
++};
++
++static const struct xe_ring_ops auxccs_ring_ops_gen12_render_compute = {
++	.emit_job = emit_job_gen12_render_compute,
++	.emit_aux_table_inv = emit_aux_table_inv_render_compute,
++};
++
+ const struct xe_ring_ops *
+ xe_ring_ops_get(struct xe_gt *gt, enum xe_engine_class class)
+ {
++	struct xe_device *xe = gt_to_xe(gt);
++
+ 	switch (class) {
+ 	case XE_ENGINE_CLASS_OTHER:
+ 		return &ring_ops_gen12_gsc;
+ 	case XE_ENGINE_CLASS_COPY:
+ 		return &ring_ops_gen12_copy;
+ 	case XE_ENGINE_CLASS_VIDEO_DECODE:
++		if (has_aux_ccs(xe))
++			return &auxccs_ring_ops_gen12_video_decode;
++		else
++			return &ring_ops_gen12_video;
+ 	case XE_ENGINE_CLASS_VIDEO_ENHANCE:
+-		return &ring_ops_gen12_video;
++		if (has_aux_ccs(xe))
++			return &auxccs_ring_ops_gen12_video_enhance;
++		else
++			return &ring_ops_gen12_video;
+ 	case XE_ENGINE_CLASS_RENDER:
+ 	case XE_ENGINE_CLASS_COMPUTE:
+-		return &ring_ops_gen12_render_compute;
++		if (has_aux_ccs(xe))
++			return &auxccs_ring_ops_gen12_render_compute;
++		else
++			return &ring_ops_gen12_render_compute;
+ 	default:
+ 		return NULL;
+ 	}
+--- a/drivers/gpu/drm/xe/xe_ring_ops_types.h
++++ b/drivers/gpu/drm/xe/xe_ring_ops_types.h
+@@ -6,6 +6,9 @@
+ #ifndef _XE_RING_OPS_TYPES_H_
+ #define _XE_RING_OPS_TYPES_H_
+ 
++#include <linux/types.h>
++
++struct xe_gt;
+ struct xe_sched_job;
+ 
+ #define MAX_JOB_SIZE_DW 58
+@@ -17,6 +20,9 @@
+ struct xe_ring_ops {
+ 	/** @emit_job: Write job to ring */
+ 	void (*emit_job)(struct xe_sched_job *job);
++
++	/** @emit_aux_table_inv: Emit aux table invalidation to the ring */
++	u32 *(*emit_aux_table_inv)(struct xe_gt *gt, u32 *cmd);
+ };
+ 
+ #endif

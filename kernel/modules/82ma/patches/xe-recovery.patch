@@ -1,0 +1,127 @@
+82MA Linux 6.18.21 xe backport, adapted for #68.
+225d02cb46d0e567eb788308168159f61735c8fe  Matthew Brost  drm/xe: Issue GGTT invalidation under lock in ggtt_node_remove
+5627392001802a98ed6cf8cf79a303abd00d1c0f  Tvrtko Ursulin  drm/xe/xelp: Fix Wa_18022495364
+b1107d085e7e8ed15ba6f80c102528a9c8a6cb0e  Rodrigo Vivi  drm/xe: fix job timeout recovery for unstarted jobs and kernel queues
+ddb375d2ea5fd9f4bc5ebc998a4b1372354bc8e6  Himal Prasad Ghimiray  drm/xe/guc: Restore TDR timeout when resubmitting jobs after GT reset
+7b90db6f024b838ec296a7815e38bb2522a54844 Order ring writes before ring tail updates
+
+--- a/drivers/gpu/drm/xe/xe_ggtt.c
++++ b/drivers/gpu/drm/xe/xe_ggtt.c
+@@ -345,15 +345,10 @@
+ 		xe_ggtt_clear(ggtt, node->base.start, node->base.size);
+ 	drm_mm_remove_node(&node->base);
+ 	node->base.size = 0;
++	if (bound && node->invalidate_on_remove)
++		xe_ggtt_invalidate(ggtt);
+ 	mutex_unlock(&ggtt->lock);
+ 
+-	if (!bound)
+-		goto free_node;
+-
+-	if (node->invalidate_on_remove)
+-		xe_ggtt_invalidate(ggtt);
+-
+-free_node:
+ 	xe_ggtt_node_fini(node);
+ }
+ 
+--- a/drivers/gpu/drm/xe/xe_guc_submit.c
++++ b/drivers/gpu/drm/xe/xe_guc_submit.c
+@@ -1137,7 +1137,8 @@
+ 			   xe_sched_job_seqno(job), xe_sched_job_lrc_seqno(job),
+ 			   q->guc->id);
+ 
+-		return xe_sched_invalidate_job(job, 2);
++		/* An unscheduled job needs GT recovery below. */
++		return true;
+ 	}
+ 
+ 	ctx_timestamp = lower_32_bits(xe_lrc_ctx_timestamp(q->lrc[0]));
+@@ -1379,21 +1380,20 @@
+ 			       xe_sched_job_seqno(job), xe_sched_job_lrc_seqno(job),
+ 			       q->guc->id, q->flags);
+ 
+-	/*
+-	 * Kernel jobs should never fail, nor should VM jobs if they do
+-	 * somethings has gone wrong and the GT needs a reset
+-	 */
+-	xe_gt_WARN(q->gt, q->flags & EXEC_QUEUE_FLAG_KERNEL,
+-		   "Kernel-submitted job timed out\n");
+-	xe_gt_WARN(q->gt, q->flags & EXEC_QUEUE_FLAG_VM && !exec_queue_killed(q),
+-		   "VM job timed out on non-killed execqueue\n");
+-	if (!wedged && (q->flags & EXEC_QUEUE_FLAG_KERNEL ||
+-			(q->flags & EXEC_QUEUE_FLAG_VM && !exec_queue_killed(q)))) {
++	/* 6.18 sets BANNED only after this block. Never clear a prior ban. */
++	if (!wedged && ((q->flags & EXEC_QUEUE_FLAG_KERNEL) ||
++			(!skip_timeout_check && !xe_sched_job_started(job)))) {
+ 		if (!xe_sched_invalidate_job(job, 2)) {
+ 			clear_exec_queue_check_timeout(q);
+ 			xe_gt_reset_async(q->gt);
+ 			goto rearm;
+ 		}
++		if (q->flags & EXEC_QUEUE_FLAG_KERNEL) {
++			xe_gt_WARN(q->gt, true, "Kernel-submitted job timed out\n");
++			xe_device_declare_wedged(gt_to_xe(q->gt));
++		}
++	} else if (!wedged && (q->flags & EXEC_QUEUE_FLAG_VM) && !exec_queue_killed(q)) {
++		xe_gt_WARN(q->gt, true, "VM job timed out on non-killed execqueue\n");
+ 	}
+ 
+ 	/* Finish cleaning up exec queue via deregister */
+@@ -1647,6 +1647,12 @@
+ 	.process_msg = guc_exec_queue_process_msg,
+ };
+ 
++static long guc_exec_queue_job_timeout(struct xe_exec_queue *q)
++{
++	return (q->vm && xe_vm_in_lr_mode(q->vm)) ? MAX_SCHEDULE_TIMEOUT :
++		msecs_to_jiffies(q->sched_props.job_timeout_ms);
++}
++
+ static int guc_exec_queue_init(struct xe_exec_queue *q)
+ {
+ 	struct xe_gpu_scheduler *sched;
+@@ -1669,8 +1675,7 @@
+ 	for (i = 0; i < MAX_STATIC_MSG_TYPE; ++i)
+ 		INIT_LIST_HEAD(&ge->static_msgs[i].link);
+ 
+-	timeout = (q->vm && xe_vm_in_lr_mode(q->vm)) ? MAX_SCHEDULE_TIMEOUT :
+-		  msecs_to_jiffies(q->sched_props.job_timeout_ms);
++	timeout = guc_exec_queue_job_timeout(q);
+ 	err = xe_sched_init(&ge->sched, &drm_sched_ops, &xe_sched_ops,
+ 			    NULL, q->lrc[0]->ring.size / MAX_JOB_SIZE_BYTES, 64,
+ 			    timeout, guc_to_gt(guc)->ordered_wq, NULL,
+@@ -2068,6 +2073,8 @@
+ 		trace_xe_exec_queue_resubmit(q);
+ 		for (i = 0; i < q->width; ++i)
+ 			xe_lrc_set_ring_head(q->lrc[i], q->lrc[i]->ring.tail);
++		if (q->flags & EXEC_QUEUE_FLAG_KERNEL)
++			sched->base.timeout = guc_exec_queue_job_timeout(q);
+ 		xe_sched_resubmit_jobs(sched);
+ 	}
+ 
+--- a/drivers/gpu/drm/xe/xe_lrc.c
++++ b/drivers/gpu/drm/xe/xe_lrc.c
+@@ -1184,7 +1184,7 @@
+ 	if (xe_gt_WARN_ON(lrc->gt, max_len < 3))
+ 		return -ENOSPC;
+ 
+-	*cmd++ = MI_LOAD_REGISTER_IMM | MI_LRI_NUM_REGS(1);
++	*cmd++ = MI_LOAD_REGISTER_IMM | MI_LRI_LRM_CS_MMIO | MI_LRI_NUM_REGS(1);
+ 	*cmd++ = CS_DEBUG_MODE2(0).addr;
+ 	*cmd++ = _MASKED_BIT_ENABLE(INSTRUCTION_STATE_CACHE_INVALIDATE);
+ 
+@@ -1692,6 +1692,13 @@
+ 
+ 		__xe_lrc_write_ring(lrc, ring, &noop, sizeof(noop));
+ 	}
++
++	/*
++	 * The ring and the LRC context image are both WC, so the ring tail
++	 * update which publishes these writes can become visible to the device
++	 * first. Ensure the ring contents are visible before returning.
++	 */
++	xe_device_wmb(xe);
+ }
+ 
+ u64 xe_lrc_descriptor(struct xe_lrc *lrc)

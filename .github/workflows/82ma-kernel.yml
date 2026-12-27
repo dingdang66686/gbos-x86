@@ -2,7 +2,7 @@ name: 82MA full kernel
 on:
   push:
     branches: [lab/82ma-kernel]
-    paths: ['kernel/**', '.github/workflows/82ma-kernel.yml', 'usb/stage0_init.sh', 'usb/out/BOOTX64.EFI', 'usb/make_initramfs.py', 'lapis/qemu/cpio_tree.py', 'tools/extract_ikconfig.py']
+    paths: ['kernel/**', 'tools/ipu6hal/psys/**', '.github/workflows/82ma-kernel.yml', 'usb/stage0_init.sh', 'usb/out/BOOTX64.EFI', 'usb/make_initramfs.py', 'lapis/qemu/cpio_tree.py', 'tools/extract_ikconfig.py']
 permissions:
   contents: read
 jobs:
@@ -16,6 +16,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /kernel/
+            /tools/ipu6hal/psys/
             /usb/stage0_init.sh
             /usb/make_initramfs.py
             /usb/out/BOOTX64.EFI
@@ -57,6 +58,26 @@ jobs:
         with:
           name: 82ma-kernel-${{ github.sha }}
           path: /build/dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Rebuild 82MA drivers with the exported SDK
+        run: |
+          set -euo pipefail
+          rev=e52f5e8f1da6aac7063358ec85514d603e51e44e
+          git init -q /build/intel
+          git -C /build/intel fetch --depth=1 --no-tags https://github.com/intel/ipu6-drivers "$rev"
+          git -C /build/intel checkout --detach "$rev"
+          mkdir /build/ack
+          git -C /build/inputs/common.git archive 3938c8d97142d5cf31543aa96f864a2cf832dda0 drivers/gpu/drm/{xe,i915} drivers/hid drivers/media/{pci/intel,i2c/ov5675.c} drivers/platform/x86/intel/int3472 drivers/net/wireless/intel/iwlwifi net/bluetooth include/linux/platform_data/x86/int3472.h | tar xf - -C /build/ack
+          bash kernel/ci/device.sh /build/dist /build/ack /build/inputs/clang-r584948b /build/intel /build/device
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 82ma-drivers-${{ github.sha }}
+          path: |
+            /build/device/device-modules.tar.gz
+            /build/device/result/abi.tsv
+            /build/device/result/gbos-build-id
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

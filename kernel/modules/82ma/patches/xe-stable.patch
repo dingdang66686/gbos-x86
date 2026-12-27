@@ -1,0 +1,182 @@
+82MA Linux 6.18.21 xe backport, adapted for #68.
+46048f725d7d35d24183c0407df1763e533652a6  Helen Koike  drm/xe/lrc: Restore CTX_CS_INDIRECT_CTX_OFFSET programming for pre-Xe2
+21976fe5258494ac38b63d103be81bf1180ae4ae  Matthew Brost  drm/xe: Wait on external BO kernel fences in exec IOCTL
+4c10fd55187aaf7882bbb281ca37d6729198821e  Tangudu Tilak Tirumalesh  drm/xe: Clear pending_disable before signaling suspend fence
+be3e60588c6a33e5a172425255add25dc96e6281  Umesh Nerlige Ramappa  drm/xe/guc: Reject a duplicate deregister-done G2H
+150c0760cb83e736889eadda69165c60fdfaeeae  Jagmeet Randhawa  drm/xe/guc: Do not attribute a TDR disable to a pending suspend
+6b17f4c2bbbb895ebc528bc3f929bdfe1f0ae4fa  Zongyao Bai  drm/xe/guc: Treat CT-disabled TLB invalidation as cancelled
+
+
+--- a/drivers/gpu/drm/xe/regs/xe_lrc_layout.h
++++ b/drivers/gpu/drm/xe/regs/xe_lrc_layout.h
+@@ -40,4 +40,7 @@
+ #define INDIRECT_CTX_RING_START_UDW	(0x08 + 1)
+ #define INDIRECT_CTX_RING_CTL		(0x0a + 1)
+ 
++#define CTX_INDIRECT_CTX_OFFSET_MASK	REG_GENMASK(15, 6)
++#define CTX_INDIRECT_CTX_OFFSET_DEFAULT	REG_FIELD_PREP(CTX_INDIRECT_CTX_OFFSET_MASK, 0xd)
++
+ #endif
+--- a/drivers/gpu/drm/xe/xe_exec.c
++++ b/drivers/gpu/drm/xe/xe_exec.c
+@@ -286,13 +286,24 @@
+ 		goto err_exec;
+ 	}
+ 
+-	/* Wait behind rebinds */
++	/*
++	 * Wait behind rebinds and any kernel operations (evictions, defrag
++	 * moves, ...) on the VM and all external BOs. The VM's private BOs
++	 * carry their kernel ops in the VM dma-resv KERNEL slot, while each
++	 * external BO carries them in its own dma-resv KERNEL slot; both are
++	 * covered by iterating every object locked by the exec, mirroring the
++	 * drm_gpuvm_resv_add_fence() below.
++	 */
+ 	if (!xe_vm_in_lr_mode(vm)) {
+-		err = xe_sched_job_add_deps(job,
+-					    xe_vm_resv(vm),
+-					    DMA_RESV_USAGE_KERNEL);
+-		if (err)
+-			goto err_put_job;
++		struct drm_gem_object *obj;
++		unsigned long index;
++
++		drm_exec_for_each_locked_object(exec, index, obj) {
++			err = xe_sched_job_add_deps(job, obj->resv,
++						    DMA_RESV_USAGE_KERNEL);
++			if (err)
++				goto err_put_job;
++		}
+ 	}
+ 
+ 	for (i = 0; i < num_syncs && !err; i++)
+--- a/drivers/gpu/drm/xe/xe_guc_submit.c
++++ b/drivers/gpu/drm/xe/xe_guc_submit.c
+@@ -2178,30 +2178,40 @@
+ 		xe_gt_assert(guc_to_gt(guc), runnable_state == 0);
+ 		xe_gt_assert(guc_to_gt(guc), exec_queue_pending_disable(q));
+ 
+-		if (q->guc->suspend_pending) {
++		/*
++		 * A TDR stops the scheduler, which can trap a queued SUSPEND
++		 * message, and then issues a disable of its own. suspend_pending
++		 * is still set in that case, so only attribute this SCHED_DONE
++		 * to a suspend if the SUSPEND message actually ran, i.e. it
++		 * marked the queue suspended before disabling scheduling. The
++		 * trapped message completes the suspend once submission
++		 * restarts.
++		 */
++		if (q->guc->suspend_pending && exec_queue_suspended(q)) {
++			clear_exec_queue_pending_disable(q);
+ 			suspend_fence_signal(q);
++		} else {
++			/*
++			 * Make sure to clear the pending_disable only after
++			 * sampling the destroyed state. We want to ensure we
++			 * don't trigger the unregister too early with something
++			 * intending to only disable scheduling. The caller
++			 * doing the destroy must wait for an ongoing
++			 * pending_disable before marking as destroyed.
++			 */
++			bool destroyed = !check_timeout && exec_queue_destroyed(q);
++
+ 			clear_exec_queue_pending_disable(q);
+-		} else {
+-			if (exec_queue_banned(q) || check_timeout) {
+-				smp_wmb();
+-				wake_up_all(&guc->ct.wq);
+-			}
+-			if (!check_timeout && exec_queue_destroyed(q)) {
+-				/*
+-				 * Make sure to clear the pending_disable only
+-				 * after sampling the destroyed state. We want
+-				 * to ensure we don't trigger the unregister too
+-				 * early with something intending to only
+-				 * disable scheduling. The caller doing the
+-				 * destroy must wait for an ongoing
+-				 * pending_disable before marking as destroyed.
+-				 */
+-				clear_exec_queue_pending_disable(q);
++			if (destroyed)
+ 				deregister_exec_queue(guc, q);
+-			} else {
+-				clear_exec_queue_pending_disable(q);
+-			}
+ 		}
++
++		/*
++		 * Wake after pending_disable is cleared, not before, so waiters
++		 * such as the TDR see the updated state on the first re-check.
++		 */
++		smp_wmb();
++		wake_up_all(&guc->ct.wq);
+ 	}
+ }
+ 
+@@ -2260,8 +2270,15 @@
+ 	if (unlikely(!q))
+ 		return -EPROTO;
+ 
+-	if (!exec_queue_destroyed(q) || exec_queue_pending_disable(q) ||
+-	    exec_queue_pending_enable(q) || exec_queue_enabled(q)) {
++	/*
++	 * The registered bit is cleared by the first deregister-done, but the
++	 * guc_id is only freed once the deferred destroy work has run, so the
++	 * lookup above still resolves in between. Checking it here makes a
++	 * duplicate notification an error rather than a second destroy.
++	 */
++	if (!exec_queue_registered(q) || !exec_queue_destroyed(q) ||
++	    exec_queue_pending_disable(q) || exec_queue_pending_enable(q) ||
++	    exec_queue_enabled(q)) {
+ 		xe_gt_err(guc_to_gt(guc),
+ 			  "DEREGISTER_DONE: Unexpected engine state 0x%04x, guc_id=%d",
+ 			  atomic_read(&q->guc->state), q->guc->id);
+--- a/drivers/gpu/drm/xe/xe_guc_tlb_inval.c
++++ b/drivers/gpu/drm/xe/xe_guc_tlb_inval.c
+@@ -26,12 +26,22 @@
+ static int send_tlb_inval(struct xe_guc *guc, const u32 *action, int len)
+ {
+ 	struct xe_gt *gt = guc_to_gt(guc);
++	int ret;
+ 
+ 	xe_gt_assert(gt, action[1]);	/* Seqno */
+ 
+ 	xe_gt_stats_incr(gt, XE_GT_STATS_ID_TLB_INVAL, 1);
+-	return xe_guc_ct_send(&guc->ct, action, len,
+-			      G2H_LEN_DW_TLB_INVALIDATE, 1);
++	ret = xe_guc_ct_send(&guc->ct, action, len, G2H_LEN_DW_TLB_INVALIDATE, 1);
++
++	/*
++	 * A disabled CT can't deliver the request, and the GuC is reloaded
++	 * with all TLBs invalid before the CT is enabled again, so there is
++	 * nothing left to invalidate. Report it as cancelled, like a stopped CT.
++	 */
++	if (ret == -ENODEV)
++		return -ECANCELED;
++
++	return ret;
+ }
+ 
+ #define MAKE_INVAL_OP(type)	((type << XE_GUC_TLB_INVAL_TYPE_SHIFT) | \
+--- a/drivers/gpu/drm/xe/xe_lrc.c
++++ b/drivers/gpu/drm/xe/xe_lrc.c
+@@ -1371,15 +1371,15 @@
+ 	finish_bo(&state);
+ 	kfree(state.buffer);
+ 
+-	/*
+-	 * Enable INDIRECT_CTX leaving INDIRECT_CTX_OFFSET at its default: it
+-	 * varies per engine class, but the default is good enough
+-	 */
+ 	xe_lrc_write_ctx_reg(lrc,
+ 			     CTX_CS_INDIRECT_CTX,
+ 			     (xe_bo_ggtt_addr(lrc->bo) + state.offset) |
+ 			     /* Size in CLs. */
+ 			     (state.written * sizeof(u32) / 64));
++	if (GRAPHICS_VER(lrc_to_xe(lrc)) < 20)
++		xe_lrc_write_ctx_reg(lrc,
++				     CTX_CS_INDIRECT_CTX_OFFSET,
++				     CTX_INDIRECT_CTX_OFFSET_DEFAULT);
+ 
+ 	return 0;
+ }

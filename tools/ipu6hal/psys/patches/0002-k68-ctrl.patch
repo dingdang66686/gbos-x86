@@ -1,0 +1,12 @@
+--- a/ipu6-psys.c
++++ b/ipu6-psys.c
+@@ -550,7 +550,8 @@
+ 					unsigned int psys_divisor,
+ 					unsigned int psys_qos_floor)
+ {
+-	struct ipu6_buttress_ctrl *ctrl = isp->psys->ctrl;
++	/* On #68 ipu6_pci_probe() passes a writable devm_kmemdup() copy. */
++	struct ipu6_buttress_ctrl *ctrl = (struct ipu6_buttress_ctrl *)isp->psys->ctrl;
+ 
+ 	mutex_lock(&isp->buttress.power_mutex);
+ 

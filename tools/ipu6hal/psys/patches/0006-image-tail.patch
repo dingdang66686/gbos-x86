@@ -1,0 +1,140 @@
+--- a/ipu-psys.c
++++ b/ipu-psys.c
+@@ -60,6 +60,13 @@
+ #include "ipu6-fw-com.h"
+ #endif
+ 
++/* Opt-in at module load. Only page-aligned full-resolution image imports
++ * of this exact size can have an extra device-only page. Never extend
++ * the exported DMA-BUF or a CPU mapping. */
++static unsigned int image_tail_bytes;
++module_param(image_tail_bytes, uint, 0444);
++MODULE_PARM_DESC(image_tail_bytes, "Imported image size requiring a private IPU tail page (0 disables)");
++
+ static bool async_fw_init;
+ module_param(async_fw_init, bool, 0664);
+ MODULE_PARM_DESC(async_fw_init, "Enable asynchronous firmware initialization");
+@@ -941,14 +948,79 @@
+ }
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 5)
++/* ipu6_dma_map_sgtable translates PCI DMA addresses in place. Give it
++ * a private list of DMA segments and a per-buffer coherent tail page.
++ * The exporter always gets its exact unmodified attachment back. */
++static int ipu_psys_add_tail(struct device *dev, struct ipu_psys_kbuffer *kbuf)
++{
++	struct sg_table *src = kbuf->sgt, *table;
++	struct scatterlist *s, *d;
++	size_t left = kbuf->dbuf->size;
++	unsigned int i;
++	int ret;
++
++	if (!dev_is_dma_coherent(dev) || !PAGE_ALIGNED(left) ||
++	    !src->nents || src->nents > left / PAGE_SIZE)
++		return -EINVAL;
++
++	table = kzalloc(sizeof(*table), GFP_KERNEL);
++	if (!table)
++		return -ENOMEM;
++	ret = sg_alloc_table(table, src->nents + 1, GFP_KERNEL);
++	if (ret)
++		goto free_table;
++	d = table->sgl;
++	for_each_sg(src->sgl, s, src->nents, i) {
++		unsigned int len = sg_dma_len(s);
++
++		ret = -EINVAL;
++		if (!len || !PAGE_ALIGNED(len) || !PAGE_ALIGNED(sg_dma_address(s)) ||
++		    s->offset || len > left)
++			goto free_sg;
++		sg_dma_address(d) = sg_dma_address(s);
++		sg_dma_len(d) = len;
++		left -= len;
++		d = sg_next(d);
++	}
++	if (left)
++		goto free_sg;
++
++	ret = -ENOMEM;
++	kbuf->tail_cpu = dma_alloc_coherent(dev, PAGE_SIZE, &kbuf->tail_dma,
++					 GFP_KERNEL);
++	if (!kbuf->tail_cpu)
++		goto free_sg;
++	sg_dma_address(d) = kbuf->tail_dma;
++	sg_dma_len(d) = PAGE_SIZE;
++	kbuf->tail_sgt = table;
++	return 0;
++
++free_sg:
++	sg_free_table(table);
++free_table:
++	kfree(table);
++	return ret;
++}
++
+ static void ipu_psys_unmap_image(struct ipu_psys *psys,
+ 				 struct ipu_psys_kbuffer *kbuf)
+ {
++	struct sg_table *table = kbuf->tail_sgt;
++
+ 	if (kbuf->ipu_mapped) {
+-		ipu6_dma_unmap_sgtable(psys->adev, kbuf->sgt,
++		ipu6_dma_unmap_sgtable(psys->adev, table ?: kbuf->sgt,
+ 				       DMA_BIDIRECTIONAL, 0);
+ 		kbuf->ipu_mapped = false;
+ 	}
++	if (!table)
++		return;
++	dma_free_coherent(&psys->adev->isp->pdev->dev, PAGE_SIZE,
++			  kbuf->tail_cpu, kbuf->tail_dma);
++	sg_free_table(table);
++	kfree(table);
++	kbuf->tail_sgt = NULL;
++	kbuf->tail_cpu = NULL;
++	kbuf->len = kbuf->dbuf->size;
+ }
+ #endif
+ 
+@@ -1358,11 +1430,26 @@
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 5)
+ 	if (!kbuf->userptr) {
+-		ret = ipu6_dma_map_sgtable(psys->adev, kbuf->sgt,
+-					   DMA_BIDIRECTIONAL, 0);
+-		if (ret || !kbuf->sgt->nents)
++		struct sg_table *table = kbuf->sgt;
++
++		if (image_tail_bytes && dbuf->size == image_tail_bytes) {
++			ret = ipu_psys_add_tail(dev, kbuf);
++			if (ret)
++				goto kbuf_map_fail;
++			table = kbuf->tail_sgt;
++		}
++		ret = ipu6_dma_map_sgtable(psys->adev, table, DMA_BIDIRECTIONAL, 0);
++		if (ret || !table->nents)
+ 			goto kbuf_map_fail;
+ 		kbuf->ipu_mapped = true;
++		if (kbuf->tail_sgt) {
++			kbuf->dma_addr = sg_dma_address(table->sgl);
++			kbuf->len = dbuf->size + PAGE_SIZE;
++			kbuf->kaddr = NULL;
++			dev_info_once(dev, "PSYS image tail mapped: %zu + %lu bytes\n",
++				      dbuf->size, PAGE_SIZE);
++			goto mapbuf_end;
++		}
+ 	}
+ #endif
+ 
+--- a/ipu-psys.h
++++ b/ipu-psys.h
+@@ -311,6 +311,10 @@
+ };
+ 
+ struct ipu_psys_kbuffer {
++	/* Optional device-only mapping. The exporter owns the original sgt. */
++	struct sg_table *tail_sgt;
++	void *tail_cpu;
++	dma_addr_t tail_dma;
+ 	bool ipu_mapped;
+ 	u64 len;
+ 	unsigned long userptr;

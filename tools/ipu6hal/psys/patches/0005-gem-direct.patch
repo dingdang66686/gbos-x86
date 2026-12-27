@@ -1,0 +1,57 @@
+--- a/ipu-psys.c
++++ b/ipu-psys.c
+@@ -16,6 +16,11 @@
+ #include <linux/overflow.h>
+ #include <linux/version.h>
+ #include <linux/poll.h>
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 5) && IS_REACHABLE(CONFIG_DRM)
++#include <linux/dma-map-ops.h>
++#include <drm/drm_gem.h>
++#include <drm/drm_prime.h>
++#endif
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
+ #include <linux/sched.h>
+ #else
+@@ -1362,6 +1367,22 @@
+ #endif
+ 
+ 	kbuf->dma_addr = sg_dma_address(kbuf->sgt->sgl);
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 5) && IS_REACHABLE(CONFIG_DRM)
++	/* Xe image buffers can be DMA mapped but lack a GEM CPU vmap.
++	 * Only skip a known unsupported operation on coherent imports.
++	 * Process groups still require a CPU address at submission.
++	 */
++	if (!kbuf->userptr && dev_is_dma_coherent(dev) &&
++	    dbuf->ops->vmap == drm_gem_dmabuf_vmap) {
++		struct drm_gem_object *obj = dbuf->priv;
++
++		if (obj && obj->funcs && !obj->funcs->vmap) {
++			kbuf->kaddr = NULL;
++			goto mapbuf_end;
++		}
++	}
++#endif
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) && LINUX_VERSION_CODE != KERNEL_VERSION(5, 10, 46)
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 255)
+--- a/ipu6-psys.c
++++ b/ipu6-psys.c
+@@ -310,7 +310,7 @@
+ 	mutex_lock(&fh->mutex);
+ 	fd = cmd->pg;
+ 	kpgbuf = ipu_psys_lookup_kbuffer(fh, fd);
+-	if (!kpgbuf || !kpgbuf->sgt) {
++	if (!kpgbuf || !kpgbuf->sgt || !kpgbuf->kaddr) {
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
+ 		dev_err(&psys->adev->dev, "%s kbuf %p with fd %d not found.\n",
+ #else
+@@ -323,7 +323,7 @@
+ 
+ 	/* check and remap if possible */
+ 	kpgbuf = ipu_psys_mapbuf_locked(fd, fh);
+-	if (!kpgbuf || !kpgbuf->sgt) {
++	if (!kpgbuf || !kpgbuf->sgt || !kpgbuf->kaddr) {
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
+ 		dev_err(&psys->adev->dev, "%s remap failed\n", __func__);
+ #else

@@ -1,0 +1,13 @@
+--- a/drivers/media/pci/intel/ipu-bridge.c
++++ b/drivers/media/pci/intel/ipu-bridge.c
+@@ -88,6 +88,10 @@
+ 	IPU_SENSOR_CONFIG("OVTIDB10", 1, 560000000),
+ 	/* Omnivision OV2680 */
+ 	IPU_SENSOR_CONFIG("OVTI2680", 1, 331200000),
++	/* GalaxyCore GC5035 */
++	IPU_SENSOR_CONFIG("GCTI5035", 1, 438000000),
++	/* Omnivision OV5678 */
++	IPU_SENSOR_CONFIG("OVTI5678", 1, 450000000),
+ 	/* Omnivision OV8856 */
+ 	IPU_SENSOR_CONFIG("OVTI8856", 3, 180000000, 360000000, 720000000),
+ 	/* Toshiba T4KA3 */

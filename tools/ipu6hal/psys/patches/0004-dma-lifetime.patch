@@ -1,0 +1,77 @@
+--- a/ipu-psys.c
++++ b/ipu-psys.c
+@@ -935,6 +935,18 @@
+ 	return rval;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 5)
++static void ipu_psys_unmap_image(struct ipu_psys *psys,
++				 struct ipu_psys_kbuffer *kbuf)
++{
++	if (kbuf->ipu_mapped) {
++		ipu6_dma_unmap_sgtable(psys->adev, kbuf->sgt,
++				       DMA_BIDIRECTIONAL, 0);
++		kbuf->ipu_mapped = false;
++	}
++}
++#endif
++
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 5)
+ static inline void ipu_psys_kbuf_unmap(struct ipu_psys_kbuffer *kbuf)
+ #else
+@@ -977,8 +989,7 @@
+ 						  DMA_BIDIRECTIONAL);
+ #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 5)
+ 	if (!kbuf->userptr)
+-		ipu6_dma_unmap_sgtable(fh->psys->adev, kbuf->sgt,
+-				       DMA_BIDIRECTIONAL, 0);
++		ipu_psys_unmap_image(fh->psys, kbuf);
+ 
+ 	if (!IS_ERR_OR_NULL(kbuf->sgt))
+ 		dma_buf_unmap_attachment_unlocked(kbuf->db_attach,
+@@ -1344,10 +1355,9 @@
+ 	if (!kbuf->userptr) {
+ 		ret = ipu6_dma_map_sgtable(psys->adev, kbuf->sgt,
+ 					   DMA_BIDIRECTIONAL, 0);
+-		if (ret) {
+-			dev_dbg(dev, "ipu6 buf map failed\n");
++		if (ret || !kbuf->sgt->nents)
+ 			goto kbuf_map_fail;
+-		}
++		kbuf->ipu_mapped = true;
+ 	}
+ #endif
+ 
+@@ -1396,19 +1406,19 @@
+ 	return kbuf;
+ 
+ kbuf_map_fail:
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 5)
+ 	ipu_buffer_del(fh, kbuf);
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 5)
+ 	ipu_psys_kbuf_unmap(kbuf);
+ #else
+ 	if (!IS_ERR_OR_NULL(kbuf->sgt)) {
+ 		if (!kbuf->userptr)
+-			ipu6_dma_unmap_sgtable(psys->adev, kbuf->sgt,
+-					       DMA_BIDIRECTIONAL, 0);
++			ipu_psys_unmap_image(psys, kbuf);
+ 		dma_buf_unmap_attachment_unlocked(kbuf->db_attach, kbuf->sgt,
+ 						  DMA_BIDIRECTIONAL);
+ 	}
+ 	dma_buf_detach(kbuf->dbuf, kbuf->db_attach);
+ attach_fail:
++	dma_buf_put(dbuf);
+ 	ipu_buffer_del(fh, kbuf);
+ #endif
+ 	dbuf = ERR_PTR(-EINVAL);
+--- a/ipu-psys.h
++++ b/ipu-psys.h
+@@ -311,6 +311,7 @@
+ };
+ 
+ struct ipu_psys_kbuffer {
++	bool ipu_mapped;
+ 	u64 len;
+ 	unsigned long userptr;
+ 	void *kaddr;

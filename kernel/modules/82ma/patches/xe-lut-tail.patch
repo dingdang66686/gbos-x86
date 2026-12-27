@@ -1,0 +1,25 @@
+Display 12: match Google xe c4377e94 pre-CSC endpoint writes for supplied LUTs.
+
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -3963,4 +3963,6 @@
+ 		if (pre_csc_lut) {
++			u32 lut_val = 0;
++
+ 			for (i = 0; i < lut_size; i++) {
+-				u32 lut_val = drm_color_lut32_extract(pre_csc_lut[i].green, 24);
++				lut_val = drm_color_lut32_extract(pre_csc_lut[i].green, 24);
+ 
+@@ -3971,9 +3973,7 @@
+ 
+-			/* Program the max register to clamp values > 1.0. */
+-			/* TODO: Restrict to 0x7ffffff */
+-			do {
++			/* Replicate the last converted sample into slots 128..130. */
++			for (; i < lut_size + 3; i++)
+ 				intel_de_write_dsb(display, dsb,
+ 						   PLANE_PRE_CSC_GAMC_DATA_ENH(pipe, plane, 0),
+-						   (1 << 24));
+-			} while (i++ > 130);
++						   lut_val);
+ 		} else {

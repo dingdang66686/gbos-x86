@@ -15,6 +15,9 @@ done
 for s in kernelsu surface max98390; do
     P=/host/kernel/$s sh /host/kernel/$s/apply.sh
 done
+# The larger supply-name arrays affect exported structure CRCs and every consumer.
+sed 's|drivers/platform/x86/intel/int3472/int3472.h|include/linux/platform_data/x86/int3472.h|g' \
+    /host/kernel/modules/82ma/patches/int3472-discrete.patch | patch -p1 --batch --fuzz=0 --forward
 source /host/kernel/ci/env.sh
 cfg=/build/out/.config
 python3 /host/tools/extract_ikconfig.py /host/usb/out/BOOTX64.EFI > "$cfg"

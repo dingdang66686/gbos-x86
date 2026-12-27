@@ -1,0 +1,21 @@
+--- a/ipu6-psys.c
++++ b/ipu6-psys.c
+@@ -1213,6 +1213,18 @@
+ 					pm_runtime_put(dev);
+ #endif
+ 			}
++			/*
++			 * The l-scheduler keeps kppg on the module-global
++			 * start_list/stop_list. Those lists outlive the
++			 * per-file-handle sched->ppgs list, so kppg must be
++			 * unlinked from them before it is freed, otherwise a
++			 * later list_for_each_entry_safe() over the global list
++			 * dereferences the freed node (use-after-free seen in
++			 * ipu_psys_scheduler_add_kppg()).
++			 */
++			ipu_psys_scheduler_remove_kppg(kppg, SCHED_START_LIST);
++			ipu_psys_scheduler_remove_kppg(kppg, SCHED_STOP_LIST);
++
+ 			list_del(&kppg->list);
+ 			mutex_unlock(&kppg->mutex);
+ 

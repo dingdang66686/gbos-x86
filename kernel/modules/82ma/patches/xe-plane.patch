@@ -1,0 +1,931 @@
+82MA: backport the Intel Display 12 RGB plane pipeline for xe on #68.
+
+Adapted from torvalds/linux 0692602defb0..860daa4b0d09, omitting the two
+3D LUT commits. Keep bypass-only properties for the remaining planes.
+Local changes cover blob lifetime, atomic updates and pipeline validation.
+
+4cd8a64b15c1c61fbe164deacd7829899a7c5030  Chaitanya Kumar Borah  drm/i915/display: Add identifiers for driver specific blocks
+3e9b06559aa1c3daa21ff34a25b103f3fa7f0c7a  Chaitanya Kumar Borah  drm/i915: Add intel_color_op
+730df5065ee9d64f972159995832ab1a5626bd4e  Chaitanya Kumar Borah  drm/i915/color: Add helper to create intel colorop
+ef105316819d448630b83044fa83ba12905d9086  Chaitanya Kumar Borah  drm/i915/color: Create a transfer function color pipeline
+a78f1b6baf4dc240b67155209c81ef0503accf3b  Chaitanya Kumar Borah  drm/i915/color: Add framework to program CSC
+6f1e094fb6e98b99bda21133fea55970d82c2045  Chaitanya Kumar Borah  drm/i915/color: Preserve sign bit when int_bits is Zero
+f00d02707dc2265c120756f074f27fd3c158ec9c  Uma Shankar  drm/i915/color: Add plane CTM callback for D12 and beyond
+ed0ebbc89f847eebce790a6a308c8c3c1251655a  Uma Shankar  drm/i915: Add register definitions for Plane Degamma
+05df71544c44a1767be021285648c090123a92ff  Uma Shankar  drm/i915: Add register definitions for Plane Post CSC
+3b7476e786c2250177c5db0b6b9f1348813b9ce0  Uma Shankar  drm/i915/color: Add framework to program PRE/POST CSC LUT
+82caa1c8813fb333303f21dd553c85d36ffb01fe  Uma Shankar  drm/i915/color: Program Pre-CSC registers
+bf0fd7375466b7fd58b9b98193cc19b90c856faa  Uma Shankar  drm/i915/color: Program Plane Post CSC Registers
+860daa4b0d09a398a0ac9ae6fe67efd73a275968  Uma Shankar  drm/i915/color: Enable Plane Color Pipelines
+
+--- a/drivers/gpu/drm/i915/display/intel_color.c
++++ b/drivers/gpu/drm/i915/display/intel_color.c
+@@ -32,6 +32,8 @@
+ #include "intel_display_types.h"
+ #include "intel_dsb.h"
+ #include "intel_vrr.h"
++#include "skl_universal_plane.h"
++#include "skl_universal_plane_regs.h"
+ 
+ struct intel_color_funcs {
+ 	int (*color_check)(struct intel_atomic_state *state,
+@@ -87,6 +89,14 @@
+ 	 * Read config other than LUTs and CSCs, before them. Optional.
+ 	 */
+ 	void (*get_config)(struct intel_crtc_state *crtc_state);
++
++	/* Plane CSC*/
++	void (*load_plane_csc_matrix)(struct intel_dsb *dsb,
++				      const struct intel_plane_state *plane_state);
++
++	/* Plane Pre/Post CSC */
++	void (*load_plane_luts)(struct intel_dsb *dsb,
++				const struct intel_plane_state *plane_state);
+ };
+ 
+ #define CTM_COEFF_SIGN	(1ULL << 63)
+@@ -608,6 +618,8 @@
+ 
+ 	if (CTM_COEFF_NEGATIVE(coeff))
+ 		c = -c;
++
++	int_bits = max(int_bits, 1);
+ 
+ 	c = clamp(c, -(s64)BIT(int_bits + frac_bits - 1),
+ 		  (s64)(BIT(int_bits + frac_bits - 1) - 1));
+@@ -3835,6 +3847,220 @@
+ 	}
+ }
+ 
++static void
++xelpd_load_plane_csc_matrix(struct intel_dsb *dsb,
++			    const struct intel_plane_state *plane_state)
++{
++	struct intel_display *display = to_intel_display(plane_state);
++	const struct drm_plane_state *state = &plane_state->uapi;
++	enum pipe pipe = to_intel_plane(state->plane)->pipe;
++	enum plane_id plane = to_intel_plane(state->plane)->id;
++	const struct drm_property_blob *blob = plane_state->hw.ctm;
++	struct drm_color_ctm_3x4 *ctm;
++	const u64 *input;
++	u16 coeffs[9] = {};
++	int i, j;
++
++	if (!icl_is_hdr_plane(display, plane) || !blob)
++		return;
++
++	ctm = blob->data;
++	input = ctm->matrix;
++
++	/*
++	 * Convert fixed point S31.32 input to format supported by the
++	 * hardware.
++	 */
++	for (i = 0, j = 0; i < ARRAY_SIZE(coeffs); i++) {
++		u64 abs_coeff = ((1ULL << 63) - 1) & input[j];
++
++		/*
++		 * Clamp input value to min/max supported by
++		 * hardware.
++		 */
++		abs_coeff = clamp_val(abs_coeff, 0, CTM_COEFF_4_0 - 1);
++
++		/* sign bit */
++		if (CTM_COEFF_NEGATIVE(input[j]))
++			coeffs[i] |= 1 << 15;
++
++		if (abs_coeff < CTM_COEFF_0_125)
++			coeffs[i] |= (3 << 12) |
++				      ILK_CSC_COEFF_FP(abs_coeff, 12);
++		else if (abs_coeff < CTM_COEFF_0_25)
++			coeffs[i] |= (2 << 12) |
++				      ILK_CSC_COEFF_FP(abs_coeff, 11);
++		else if (abs_coeff < CTM_COEFF_0_5)
++			coeffs[i] |= (1 << 12) |
++				      ILK_CSC_COEFF_FP(abs_coeff, 10);
++		else if (abs_coeff < CTM_COEFF_1_0)
++			coeffs[i] |= ILK_CSC_COEFF_FP(abs_coeff, 9);
++		else if (abs_coeff < CTM_COEFF_2_0)
++			coeffs[i] |= (7 << 12) |
++				      ILK_CSC_COEFF_FP(abs_coeff, 8);
++		else
++			coeffs[i] |= (6 << 12) |
++				      ILK_CSC_COEFF_FP(abs_coeff, 7);
++
++		/* Skip postoffs */
++		if (!((j + 2) % 4))
++			j += 2;
++		else
++			j++;
++	}
++
++	intel_de_write_dsb(display, dsb, PLANE_CSC_COEFF(pipe, plane, 0),
++			   coeffs[0] << 16 | coeffs[1]);
++	intel_de_write_dsb(display, dsb, PLANE_CSC_COEFF(pipe, plane, 1),
++			   coeffs[2] << 16);
++
++	intel_de_write_dsb(display, dsb, PLANE_CSC_COEFF(pipe, plane, 2),
++			   coeffs[3] << 16 | coeffs[4]);
++	intel_de_write_dsb(display, dsb, PLANE_CSC_COEFF(pipe, plane, 3),
++			   coeffs[5] << 16);
++
++	intel_de_write_dsb(display, dsb, PLANE_CSC_COEFF(pipe, plane, 4),
++			   coeffs[6] << 16 | coeffs[7]);
++	intel_de_write_dsb(display, dsb, PLANE_CSC_COEFF(pipe, plane, 5),
++			   coeffs[8] << 16);
++
++	intel_de_write_dsb(display, dsb, PLANE_CSC_PREOFF(pipe, plane, 0), 0);
++	intel_de_write_dsb(display, dsb, PLANE_CSC_PREOFF(pipe, plane, 1), 0);
++	intel_de_write_dsb(display, dsb, PLANE_CSC_PREOFF(pipe, plane, 2), 0);
++
++	/*
++	 * Conversion from S31.32 to S0.12. BIT[12] is the signed bit
++	 */
++	intel_de_write_dsb(display, dsb,
++			   PLANE_CSC_POSTOFF(pipe, plane, 0),
++			   ctm_to_twos_complement(input[3], 0, 12));
++	intel_de_write_dsb(display, dsb,
++			   PLANE_CSC_POSTOFF(pipe, plane, 1),
++			   ctm_to_twos_complement(input[7], 0, 12));
++	intel_de_write_dsb(display, dsb,
++			   PLANE_CSC_POSTOFF(pipe, plane, 2),
++			   ctm_to_twos_complement(input[11], 0, 12));
++}
++
++static void
++xelpd_program_plane_pre_csc_lut(struct intel_dsb *dsb,
++				const struct intel_plane_state *plane_state)
++{
++	struct intel_display *display = to_intel_display(plane_state);
++	const struct drm_plane_state *state = &plane_state->uapi;
++	enum pipe pipe = to_intel_plane(state->plane)->pipe;
++	enum plane_id plane = to_intel_plane(state->plane)->id;
++	const struct drm_color_lut32 *pre_csc_lut = plane_state->hw.degamma_lut->data;
++	u32 i, lut_size;
++
++	if (icl_is_hdr_plane(display, plane)) {
++		lut_size = 128;
++
++		intel_de_write_dsb(display, dsb,
++				   PLANE_PRE_CSC_GAMC_INDEX_ENH(pipe, plane, 0),
++				   PLANE_PAL_PREC_AUTO_INCREMENT);
++
++		if (pre_csc_lut) {
++			for (i = 0; i < lut_size; i++) {
++				u32 lut_val = drm_color_lut32_extract(pre_csc_lut[i].green, 24);
++
++				intel_de_write_dsb(display, dsb,
++						   PLANE_PRE_CSC_GAMC_DATA_ENH(pipe, plane, 0),
++						   lut_val);
++			}
++
++			/* Program the max register to clamp values > 1.0. */
++			/* TODO: Restrict to 0x7ffffff */
++			do {
++				intel_de_write_dsb(display, dsb,
++						   PLANE_PRE_CSC_GAMC_DATA_ENH(pipe, plane, 0),
++						   (1 << 24));
++			} while (i++ > 130);
++		} else {
++			for (i = 0; i < lut_size; i++) {
++				u32 v = (i * ((1 << 24) - 1)) / (lut_size - 1);
++
++				intel_de_write_dsb(display, dsb,
++						   PLANE_PRE_CSC_GAMC_DATA_ENH(pipe, plane, 0), v);
++			}
++
++			do {
++				intel_de_write_dsb(display, dsb,
++						   PLANE_PRE_CSC_GAMC_DATA_ENH(pipe, plane, 0),
++						   1 << 24);
++			} while (i++ < 130);
++		}
++
++		intel_de_write_dsb(display, dsb, PLANE_PRE_CSC_GAMC_INDEX_ENH(pipe, plane, 0), 0);
++	}
++}
++
++static void
++xelpd_program_plane_post_csc_lut(struct intel_dsb *dsb,
++				 const struct intel_plane_state *plane_state)
++{
++	struct intel_display *display = to_intel_display(plane_state);
++	const struct drm_plane_state *state = &plane_state->uapi;
++	enum pipe pipe = to_intel_plane(state->plane)->pipe;
++	enum plane_id plane = to_intel_plane(state->plane)->id;
++	const struct drm_color_lut32 *post_csc_lut = plane_state->hw.gamma_lut->data;
++	u32 i, lut_size, lut_val;
++
++	if (icl_is_hdr_plane(display, plane)) {
++		intel_de_write_dsb(display, dsb, PLANE_POST_CSC_GAMC_INDEX_ENH(pipe, plane, 0),
++				   PLANE_PAL_PREC_AUTO_INCREMENT);
++		/* TODO: Add macro */
++		intel_de_write_dsb(display, dsb, PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH(pipe, plane, 0),
++				   PLANE_PAL_PREC_AUTO_INCREMENT);
++		if (post_csc_lut) {
++			lut_size = 32;
++			for (i = 0; i < lut_size; i++) {
++				lut_val = drm_color_lut32_extract(post_csc_lut[i].green, 24);
++
++				intel_de_write_dsb(display, dsb,
++						   PLANE_POST_CSC_GAMC_DATA_ENH(pipe, plane, 0),
++						   lut_val);
++			}
++
++			/* Segment 2 */
++			do {
++				intel_de_write_dsb(display, dsb,
++						   PLANE_POST_CSC_GAMC_DATA_ENH(pipe, plane, 0),
++						   (1 << 24));
++			} while (i++ < 34);
++		} else {
++			/*TODO: Add for segment 0 */
++			lut_size = 32;
++			for (i = 0; i < lut_size; i++) {
++				u32 v = (i * ((1 << 24) - 1)) / (lut_size - 1);
++
++				intel_de_write_dsb(display, dsb,
++						   PLANE_POST_CSC_GAMC_DATA_ENH(pipe, plane, 0), v);
++			}
++
++			do {
++				intel_de_write_dsb(display, dsb,
++						   PLANE_POST_CSC_GAMC_DATA_ENH(pipe, plane, 0),
++						   1 << 24);
++			} while (i++ < 34);
++		}
++
++		intel_de_write_dsb(display, dsb, PLANE_POST_CSC_GAMC_INDEX_ENH(pipe, plane, 0), 0);
++		intel_de_write_dsb(display, dsb,
++				   PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH(pipe, plane, 0), 0);
++	}
++}
++
++static void
++xelpd_plane_load_luts(struct intel_dsb *dsb, const struct intel_plane_state *plane_state)
++{
++	if (plane_state->hw.degamma_lut)
++		xelpd_program_plane_pre_csc_lut(dsb, plane_state);
++
++	if (plane_state->hw.gamma_lut)
++		xelpd_program_plane_post_csc_lut(dsb, plane_state);
++}
++
+ static const struct intel_color_funcs chv_color_funcs = {
+ 	.color_check = chv_color_check,
+ 	.color_commit_arm = i9xx_color_commit_arm,
+@@ -3882,6 +4108,8 @@
+ 	.lut_equal = icl_lut_equal,
+ 	.read_csc = icl_read_csc,
+ 	.get_config = skl_get_config,
++	.load_plane_csc_matrix = xelpd_load_plane_csc_matrix,
++	.load_plane_luts = xelpd_plane_load_luts,
+ };
+ 
+ static const struct intel_color_funcs icl_color_funcs = {
+@@ -3961,6 +4189,35 @@
+ 	.read_csc = ilk_read_csc,
+ 	.get_config = ilk_get_config,
+ };
++
++static void
++intel_color_load_plane_csc_matrix(struct intel_dsb *dsb,
++				  const struct intel_plane_state *plane_state)
++{
++	struct intel_display *display = to_intel_display(plane_state);
++
++	if (display->funcs.color->load_plane_csc_matrix)
++		display->funcs.color->load_plane_csc_matrix(dsb, plane_state);
++}
++
++static void
++intel_color_load_plane_luts(struct intel_dsb *dsb,
++			    const struct intel_plane_state *plane_state)
++{
++	struct intel_display *display = to_intel_display(plane_state);
++
++	if (display->funcs.color->load_plane_luts)
++		display->funcs.color->load_plane_luts(dsb, plane_state);
++}
++
++void intel_color_plane_program_pipeline(struct intel_dsb *dsb,
++					const struct intel_plane_state *plane_state)
++{
++	if (plane_state->hw.ctm)
++		intel_color_load_plane_csc_matrix(dsb, plane_state);
++	if (plane_state->hw.degamma_lut || plane_state->hw.gamma_lut)
++		intel_color_load_plane_luts(dsb, plane_state);
++}
+ 
+ void intel_color_crtc_init(struct intel_crtc *crtc)
+ {
+--- a/drivers/gpu/drm/i915/display/intel_color.h
++++ b/drivers/gpu/drm/i915/display/intel_color.h
+@@ -13,7 +13,9 @@
+ struct intel_crtc;
+ struct intel_display;
+ struct intel_dsb;
++struct intel_plane_state;
+ struct drm_property_blob;
++enum pipe;
+ 
+ void intel_color_init_hooks(struct intel_display *display);
+ int intel_color_init(struct intel_display *display);
+@@ -40,5 +42,6 @@
+ 			   const struct drm_property_blob *blob2,
+ 			   bool is_pre_csc_lut);
+ void intel_color_assert_luts(const struct intel_crtc_state *crtc_state);
+-
++void intel_color_plane_program_pipeline(struct intel_dsb *dsb,
++					const struct intel_plane_state *plane_state);
+ #endif /* __INTEL_COLOR_H__ */
+--- /dev/null
++++ b/drivers/gpu/drm/i915/display/intel_color_pipeline.c
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Copyright © 2025 Intel Corporation
++ */
++#include "intel_color.h"
++#include "intel_colorop.h"
++#include "intel_color_pipeline.h"
++#include "intel_de.h"
++#include "intel_display_types.h"
++#include "skl_universal_plane.h"
++
++/* Display 12 has three HDR planes per pipe and no per-plane 3D LUT. */
++int intel_color_pipeline_plane_init(struct drm_plane *plane, enum pipe pipe)
++{
++	struct intel_display *display = to_intel_display(plane->dev);
++	const enum intel_color_block blocks[] = {
++		INTEL_PLANE_CB_PRE_CSC_LUT, INTEL_PLANE_CB_CSC,
++		INTEL_PLANE_CB_POST_CSC_LUT,
++	};
++	struct drm_prop_enum_list pipeline = {};
++	struct drm_colorop *prev = NULL;
++	char name[32];
++	int i, ret;
++
++	if (DISPLAY_VER(display) != 12 ||
++	    !icl_is_hdr_plane(display, to_intel_plane(plane)->id))
++		return drm_plane_create_color_pipeline_property(plane, NULL, 0);
++
++	for (i = 0; i < ARRAY_SIZE(blocks); i++) {
++		struct intel_colorop *op = intel_colorop_create(blocks[i]);
++
++		if (IS_ERR(op))
++			return PTR_ERR(op);
++
++		if (blocks[i] == INTEL_PLANE_CB_CSC)
++			ret = drm_plane_colorop_ctm_3x4_init(plane->dev, &op->base,
++							     plane, DRM_COLOROP_FLAG_ALLOW_BYPASS);
++		else
++			ret = drm_plane_colorop_curve_1d_lut_init(plane->dev, &op->base,
++					plane, i == 0 ? 128 : 32,
++					DRM_COLOROP_LUT1D_INTERPOLATION_LINEAR,
++					DRM_COLOROP_FLAG_ALLOW_BYPASS);
++
++		/* 6.18 owns registered objects until mode_config cleanup. */
++		if (ret || !op->base.state) {
++			if (!op->base.dev)
++				kfree(op);
++			return ret ? ret : -ENOMEM;
++		}
++		if (prev)
++			drm_colorop_set_next_property(prev, &op->base);
++		else
++			pipeline.type = op->base.base.id;
++		prev = &op->base;
++	}
++
++	snprintf(name, sizeof(name), "Color Pipeline %u", pipeline.type);
++	pipeline.name = name;
++	return drm_plane_create_color_pipeline_property(plane, &pipeline, 1);
++}
+--- /dev/null
++++ b/drivers/gpu/drm/i915/display/intel_color_pipeline.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Copyright © 2025 Intel Corporation
++ */
++
++#ifndef __INTEL_COLOR_PIPELINE_H__
++#define __INTEL_COLOR_PIPELINE_H__
++
++struct drm_plane;
++enum pipe;
++
++int intel_color_pipeline_plane_init(struct drm_plane *plane, enum pipe pipe);
++
++#endif /* __INTEL_COLOR_PIPELINE_H__ */
+--- /dev/null
++++ b/drivers/gpu/drm/i915/display/intel_colorop.c
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: MIT
++/*
++ * Copyright © 2025 Intel Corporation
++ */
++#include "intel_colorop.h"
++
++struct intel_colorop *to_intel_colorop(struct drm_colorop *colorop)
++{
++	return container_of(colorop, struct intel_colorop, base);
++}
++
++struct intel_colorop *intel_colorop_alloc(void)
++{
++	struct intel_colorop *colorop;
++
++	colorop = kzalloc(sizeof(*colorop), GFP_KERNEL);
++	if (!colorop)
++		return ERR_PTR(-ENOMEM);
++
++	return colorop;
++}
++
++struct intel_colorop *intel_colorop_create(enum intel_color_block id)
++{
++	struct intel_colorop *colorop;
++
++	colorop = intel_colorop_alloc();
++
++	if (IS_ERR(colorop))
++		return colorop;
++
++	colorop->id = id;
++
++	return colorop;
++}
+--- /dev/null
++++ b/drivers/gpu/drm/i915/display/intel_colorop.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Copyright © 2025 Intel Corporation
++ */
++
++#ifndef __INTEL_COLOROP_H__
++#define __INTEL_COLOROP_H__
++
++#include "intel_display_types.h"
++
++struct intel_colorop *to_intel_colorop(struct drm_colorop *colorop);
++struct intel_colorop *intel_colorop_alloc(void);
++struct intel_colorop *intel_colorop_create(enum intel_color_block id);
++
++#endif /* __INTEL_COLOROP_H__ */
+--- a/drivers/gpu/drm/i915/display/intel_display.c
++++ b/drivers/gpu/drm/i915/display/intel_display.c
+@@ -63,6 +63,7 @@
+ #include "intel_cdclk.h"
+ #include "intel_clock_gating.h"
+ #include "intel_color.h"
++#include "intel_colorop.h"
+ #include "intel_crt.h"
+ #include "intel_crtc.h"
+ #include "intel_crtc_state_dump.h"
+@@ -6346,6 +6347,36 @@
+  * @dev: drm device
+  * @_state: state to validate
+  */
++/* The 6.18 core locks the plane for a colorop but need not add its state. */
++static int intel_check_plane_pipelines(struct drm_atomic_state *state)
++{
++	struct drm_colorop_state *color;
++	struct drm_colorop *op;
++	struct drm_plane_state *ps;
++	struct drm_plane *plane;
++	int i;
++
++	for_each_new_colorop_in_state(state, op, color, i) {
++		ps = drm_atomic_get_plane_state(state, op->plane);
++		if (IS_ERR(ps))
++			return PTR_ERR(ps);
++	}
++
++	for_each_new_plane_in_state(state, plane, ps, i) {
++		op = ps->color_pipeline;
++		if (!op)
++			continue;
++		/* Only RGB is covered by the first Intel pipeline series. */
++		if (ps->fb && ps->fb->format->is_yuv)
++			return -EINVAL;
++		if (op->plane != plane ||
++		    to_intel_colorop(op)->id != INTEL_PLANE_CB_PRE_CSC_LUT)
++			return -EINVAL;
++	}
++
++	return 0;
++}
++
+ int intel_atomic_check(struct drm_device *dev,
+ 		       struct drm_atomic_state *_state)
+ {
+@@ -6358,6 +6389,10 @@
+ 
+ 	if (!intel_display_driver_check_access(display))
+ 		return -ENODEV;
++
++	ret = intel_check_plane_pipelines(_state);
++	if (ret)
++		return ret;
+ 
+ 	for_each_oldnew_intel_crtc_in_state(state, crtc, old_crtc_state,
+ 					    new_crtc_state, i) {
+@@ -7243,6 +7278,7 @@
+ 	struct intel_display *display = to_intel_display(state);
+ 	struct intel_crtc_state *new_crtc_state =
+ 		intel_atomic_get_new_crtc_state(state, crtc);
++	unsigned int size = new_crtc_state->plane_color_changed ? 2048 : 1024;
+ 
+ 	if (!new_crtc_state->use_flipq &&
+ 	    !new_crtc_state->use_dsb &&
+@@ -7253,10 +7289,11 @@
+ 	 * Rough estimate:
+ 	 * ~64 registers per each plane * 8 planes = 512
+ 	 * Double that for pipe stuff and other overhead.
++	 * ~200 color registers * 3 HDR planes
+ 	 */
+ 	new_crtc_state->dsb_commit = intel_dsb_prepare(state, crtc, INTEL_DSB_0,
+ 						       new_crtc_state->use_dsb ||
+-						       new_crtc_state->use_flipq ? 1024 : 16);
++						       new_crtc_state->use_flipq ? size : 16);
+ 	if (!new_crtc_state->dsb_commit) {
+ 		new_crtc_state->use_flipq = false;
+ 		new_crtc_state->use_dsb = false;
+--- a/drivers/gpu/drm/i915/display/intel_display_limits.h
++++ b/drivers/gpu/drm/i915/display/intel_display_limits.h
+@@ -138,4 +138,12 @@
+ 	HPD_NUM_PINS
+ };
+ 
++enum intel_color_block {
++	INTEL_PLANE_CB_PRE_CSC_LUT,
++	INTEL_PLANE_CB_CSC,
++	INTEL_PLANE_CB_POST_CSC_LUT,
++
++	INTEL_CB_MAX
++};
++
+ #endif /* __INTEL_DISPLAY_LIMITS_H__ */
+--- a/drivers/gpu/drm/i915/display/intel_display_types.h
++++ b/drivers/gpu/drm/i915/display/intel_display_types.h
+@@ -637,6 +637,7 @@
+ 		enum drm_color_encoding color_encoding;
+ 		enum drm_color_range color_range;
+ 		enum drm_scaling_filter scaling_filter;
++		struct drm_property_blob *ctm, *degamma_lut, *gamma_lut;
+ 	} hw;
+ 
+ 	struct i915_vma *ggtt_vma;
+@@ -1342,6 +1343,9 @@
+ 
+ 	/* LOBF flag */
+ 	bool has_lobf;
++
++	/* to track changes in plane color blocks */
++	bool plane_color_changed;
+ };
+ 
+ enum intel_pipe_crc_source {
+@@ -1937,6 +1941,11 @@
+ 	struct intel_connector *connector;
+ };
+ 
++struct intel_colorop {
++	struct drm_colorop base;
++	enum intel_color_block id;
++};
++
+ static inline struct intel_encoder *
+ intel_attached_encoder(struct intel_connector *connector)
+ {
+--- a/drivers/gpu/drm/i915/display/intel_plane.c
++++ b/drivers/gpu/drm/i915/display/intel_plane.c
+@@ -49,6 +49,7 @@
+ #include "i9xx_plane_regs.h"
+ #include "intel_cdclk.h"
+ #include "intel_cursor.h"
++#include "intel_colorop.h"
+ #include "intel_display_rps.h"
+ #include "intel_display_trace.h"
+ #include "intel_display_types.h"
+@@ -113,6 +114,23 @@
+ 	kfree(to_intel_plane(plane));
+ }
+ 
++static void intel_plane_color_get(struct intel_plane_state *s)
++{
++	if (s->hw.ctm)
++		drm_property_blob_get(s->hw.ctm);
++	if (s->hw.degamma_lut)
++		drm_property_blob_get(s->hw.degamma_lut);
++	if (s->hw.gamma_lut)
++		drm_property_blob_get(s->hw.gamma_lut);
++}
++
++static void intel_plane_color_put(struct intel_plane_state *s)
++{
++	drm_property_blob_put(s->hw.ctm);
++	drm_property_blob_put(s->hw.degamma_lut);
++	drm_property_blob_put(s->hw.gamma_lut);
++}
++
+ /**
+  * intel_plane_duplicate_state - duplicate plane state
+  * @plane: drm plane
+@@ -144,6 +162,7 @@
+ 	if (intel_state->hw.fb)
+ 		drm_framebuffer_get(intel_state->hw.fb);
+ 
++	intel_plane_color_get(intel_state);
+ 	return &intel_state->uapi;
+ }
+ 
+@@ -167,6 +186,7 @@
+ 	__drm_atomic_helper_plane_destroy_state(&plane_state->uapi);
+ 	if (plane_state->hw.fb)
+ 		drm_framebuffer_put(plane_state->hw.fb);
++	intel_plane_color_put(plane_state);
+ 	kfree(plane_state);
+ }
+ 
+@@ -357,6 +377,7 @@
+ 	if (plane_state->hw.fb)
+ 		drm_framebuffer_put(plane_state->hw.fb);
+ 
++	intel_plane_color_put(plane_state);
+ 	memset(&plane_state->hw, 0, sizeof(plane_state->hw));
+ }
+ 
+@@ -377,6 +398,48 @@
+ 					     damage))
+ 		/* Incase helper fails, mark whole plane region as damage */
+ 		*damage = drm_plane_state_src(&new_uapi_plane_state->uapi);
++}
++
++static void
++intel_plane_color_copy_uapi_to_hw_state(struct intel_plane_state *dst,
++					const struct intel_plane_state *src,
++					struct intel_crtc *crtc)
++{
++	struct drm_atomic_state *state = src->uapi.state;
++	struct drm_colorop *op;
++	struct intel_crtc_state *cs;
++
++	if (!state || !src->uapi.color_pipeline)
++		return;
++
++	cs = intel_atomic_get_new_crtc_state(to_intel_atomic_state(state), crtc);
++	for (op = src->uapi.color_pipeline; op; op = op->next) {
++		const struct drm_colorop_state *s = drm_atomic_get_new_colorop_state(state, op);
++		struct drm_property_blob **target;
++
++		/* An unchanged stage is still protected by its plane mutex. */
++		if (!s)
++			s = op->state;
++		if (!s || s->bypass || !s->data)
++			continue;
++
++		switch (to_intel_colorop(op)->id) {
++		case INTEL_PLANE_CB_PRE_CSC_LUT:
++			target = &dst->hw.degamma_lut;
++			break;
++		case INTEL_PLANE_CB_CSC:
++			target = &dst->hw.ctm;
++			break;
++		case INTEL_PLANE_CB_POST_CSC_LUT:
++			target = &dst->hw.gamma_lut;
++			break;
++		default:
++			continue;
++		}
++		drm_property_replace_blob(target, s->data);
++		if (cs)
++			cs->plane_color_changed = true;
++	}
+ }
+ 
+ void intel_plane_copy_uapi_to_hw_state(struct intel_plane_state *plane_state,
+@@ -407,6 +470,8 @@
+ 
+ 	plane_state->uapi.src = drm_plane_state_src(&from_plane_state->uapi);
+ 	plane_state->uapi.dst = drm_plane_state_dest(&from_plane_state->uapi);
++
++	intel_plane_color_copy_uapi_to_hw_state(plane_state, from_plane_state, crtc);
+ }
+ 
+ void intel_plane_copy_hw_state(struct intel_plane_state *plane_state,
+@@ -419,6 +484,7 @@
+ 
+ 	if (plane_state->hw.fb)
+ 		drm_framebuffer_get(plane_state->hw.fb);
++	intel_plane_color_get(plane_state);
+ }
+ 
+ static void unlink_nv12_plane(struct intel_crtc_state *crtc_state,
+--- a/drivers/gpu/drm/i915/display/skl_universal_plane.c
++++ b/drivers/gpu/drm/i915/display/skl_universal_plane.c
+@@ -12,6 +12,8 @@
+ #include "i915_drv.h"
+ #include "i915_utils.h"
+ #include "intel_bo.h"
++#include "intel_color.h"
++#include "intel_color_pipeline.h"
+ #include "intel_de.h"
+ #include "intel_display_irq.h"
+ #include "intel_display_regs.h"
+@@ -1260,6 +1262,18 @@
+ 	if (plane_state->force_black)
+ 		plane_color_ctl |= PLANE_COLOR_PLANE_CSC_ENABLE;
+ 
++	if (plane_state->hw.degamma_lut)
++		plane_color_ctl |= PLANE_COLOR_PRE_CSC_GAMMA_ENABLE;
++
++	if (plane_state->hw.ctm)
++		plane_color_ctl |= PLANE_COLOR_PLANE_CSC_ENABLE;
++
++	if (plane_state->hw.gamma_lut) {
++		plane_color_ctl &= ~PLANE_COLOR_PLANE_GAMMA_DISABLE;
++		if (drm_color_lut32_size(plane_state->hw.gamma_lut) != 32)
++			plane_color_ctl |= PLANE_COLOR_POST_CSC_GAMMA_MULTSEG_ENABLE;
++	}
++
+ 	return plane_color_ctl;
+ }
+ 
+@@ -1540,6 +1554,8 @@
+ 
+ 	plane_color_ctl = plane_state->color_ctl |
+ 		glk_plane_color_ctl_crtc(crtc_state);
++
++	intel_color_plane_program_pipeline(dsb, plane_state);
+ 
+ 	/* The scaler will handle the output position */
+ 	if (plane_state->scaler_id >= 0) {
+@@ -2975,6 +2991,12 @@
+ 					  DRM_COLOR_YCBCR_BT709,
+ 					  DRM_COLOR_YCBCR_LIMITED_RANGE);
+ 
++	ret = intel_color_pipeline_plane_init(&plane->base, pipe);
++	if (ret) {
++		intel_plane_destroy(&plane->base);
++		return ERR_PTR(ret);
++	}
++
+ 	drm_plane_create_alpha_property(&plane->base);
+ 	drm_plane_create_blend_mode_property(&plane->base,
+ 					     BIT(DRM_MODE_BLEND_PIXEL_NONE) |
+--- a/drivers/gpu/drm/i915/display/skl_universal_plane_regs.h
++++ b/drivers/gpu/drm/i915/display/skl_universal_plane_regs.h
+@@ -254,6 +254,8 @@
+ #define   PLANE_COLOR_PIPE_CSC_ENABLE			REG_BIT(23) /* Pre-ICL */
+ #define   PLANE_COLOR_PLANE_CSC_ENABLE			REG_BIT(21) /* ICL+ */
+ #define   PLANE_COLOR_INPUT_CSC_ENABLE			REG_BIT(20) /* ICL+ */
++#define   PLANE_COLOR_POST_CSC_GAMMA_MULTSEG_ENABLE	REG_BIT(15) /* TGL+ */
++#define   PLANE_COLOR_PRE_CSC_GAMMA_ENABLE		REG_BIT(14)
+ #define   PLANE_COLOR_CSC_MODE_MASK			REG_GENMASK(19, 17)
+ #define   PLANE_COLOR_CSC_MODE_BYPASS			REG_FIELD_PREP(PLANE_COLOR_CSC_MODE_MASK, 0)
+ #define   PLANE_COLOR_CSC_MODE_YUV601_TO_RGB601		REG_FIELD_PREP(PLANE_COLOR_CSC_MODE_MASK, 1)
+@@ -289,6 +291,119 @@
+ #define PLANE_INPUT_CSC_POSTOFF(pipe, plane, index)	_MMIO_SKL_PLANE_DW((pipe), (plane), (index), \
+ 									   _PLANE_INPUT_CSC_POSTOFF_HI_1_A, _PLANE_INPUT_CSC_POSTOFF_HI_1_B, \
+ 									   _PLANE_INPUT_CSC_POSTOFF_HI_2_A, _PLANE_INPUT_CSC_POSTOFF_HI_2_B)
++
++#define _MMIO_PLANE_GAMC(plane, i, a, b)  _MMIO(_PIPE(plane, a, b) + (i) * 4)
++
++#define _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_1_A	0x70160
++#define _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_1_B	0x71160
++#define _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_2_A	0x70260
++#define _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_2_B	0x71260
++#define _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_1(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_1_A, \
++								      _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_1_B)
++#define _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_2(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_2_A, \
++								      _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_2_B)
++#define PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH(pipe, plane, i)	_MMIO_PLANE_GAMC(plane, i, _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_1(pipe), \
++										 _PLANE_POST_CSC_GAMC_SEG0_INDEX_ENH_2(pipe))
++
++#define _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_1_A	0x70164
++#define _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_1_B	0x71164
++#define _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_2_A	0x70264
++#define _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_2_B	0x71264
++#define _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_1(pipe)	_PIPE(pipe, _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_1_A, \
++							      _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_1_B)
++#define _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_2(pipe)	_PIPE(pipe, _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_2_A, \
++							      _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_2_B)
++#define PLANE_POST_CSC_GAMC_SEG0_DATA_ENH(pipe, plane, i)	_MMIO_PLANE_GAMC(plane, i, _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_1(pipe), \
++										 _PLANE_POST_CSC_GAMC_SEG0_DATA_ENH_2(pipe))
++
++#define _PLANE_POST_CSC_GAMC_INDEX_ENH_1_A	0x701d8
++#define _PLANE_POST_CSC_GAMC_INDEX_ENH_1_B	0x711d8
++#define _PLANE_POST_CSC_GAMC_INDEX_ENH_2_A	0x702d8
++#define _PLANE_POST_CSC_GAMC_INDEX_ENH_2_B	0x712d8
++#define _PLANE_POST_CSC_GAMC_INDEX_ENH_1(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_INDEX_ENH_1_A, \
++							      _PLANE_POST_CSC_GAMC_INDEX_ENH_1_B)
++#define _PLANE_POST_CSC_GAMC_INDEX_ENH_2(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_INDEX_ENH_2_A, \
++							      _PLANE_POST_CSC_GAMC_INDEX_ENH_2_B)
++#define PLANE_POST_CSC_GAMC_INDEX_ENH(pipe, plane, i)	_MMIO_PLANE_GAMC(plane, i, _PLANE_POST_CSC_GAMC_INDEX_ENH_1(pipe), \
++									 _PLANE_POST_CSC_GAMC_INDEX_ENH_2(pipe))
++
++#define _PLANE_POST_CSC_GAMC_DATA_ENH_1_A	0x701dc
++#define _PLANE_POST_CSC_GAMC_DATA_ENH_1_B	0x711dc
++#define _PLANE_POST_CSC_GAMC_DATA_ENH_2_A	0x702dc
++#define _PLANE_POST_CSC_GAMC_DATA_ENH_2_B	0x712dc
++#define _PLANE_POST_CSC_GAMC_DATA_ENH_1(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_DATA_ENH_1_A, \
++							      _PLANE_POST_CSC_GAMC_DATA_ENH_1_B)
++#define _PLANE_POST_CSC_GAMC_DATA_ENH_2(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_DATA_ENH_2_A, \
++							      _PLANE_POST_CSC_GAMC_DATA_ENH_2_B)
++#define PLANE_POST_CSC_GAMC_DATA_ENH(pipe, plane, i)	_MMIO_PLANE_GAMC(plane, i, _PLANE_POST_CSC_GAMC_DATA_ENH_1(pipe), \
++									 _PLANE_POST_CSC_GAMC_DATA_ENH_2(pipe))
++
++#define _PLANE_POST_CSC_GAMC_INDEX_1_A		0x704d8
++#define _PLANE_POST_CSC_GAMC_INDEX_1_B		0x714d8
++#define _PLANE_POST_CSC_GAMC_INDEX_2_A		0x705d8
++#define _PLANE_POST_CSC_GAMC_INDEX_2_B		0x715d8
++#define _PLANE_POST_CSC_GAMC_INDEX_1(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_INDEX_1_A, \
++							      _PLANE_POST_CSC_GAMC_INDEX_1_B)
++#define _PLANE_POST_CSC_GAMC_INDEX_2(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_INDEX_2_A, \
++							      _PLANE_POST_CSC_GAMC_INDEX_2_B)
++#define PLANE_POST_CSC_GAMC_INDEX(pipe, plane, i)	_MMIO_PLANE_GAMC(plane, i, _PLANE_POST_CSC_GAMC_INDEX_1(pipe), \
++									 _PLANE_POST_CSC_GAMC_INDEX_2(pipe))
++
++#define _PLANE_POST_CSC_GAMC_DATA_1_A		0x704dc
++#define _PLANE_POST_CSC_GAMC_DATA_1_B		0x714dc
++#define _PLANE_POST_CSC_GAMC_DATA_2_A		0x705dc
++#define _PLANE_POST_CSC_GAMC_DATA_2_B		0x715dc
++#define _PLANE_POST_CSC_GAMC_DATA_1(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_DATA_1_A, \
++							      _PLANE_POST_CSC_GAMC_DATA_1_B)
++#define _PLANE_POST_CSC_GAMC_DATA_2(pipe)		_PIPE(pipe, _PLANE_POST_CSC_GAMC_DATA_2_A, \
++							      _PLANE_POST_CSC_GAMC_DATA_2_B)
++#define PLANE_POST_CSC_GAMC_DATA(pipe, plane, i)	_MMIO_PLANE_GAMC(plane, i, _PLANE_POST_CSC_GAMC_DATA_1(pipe), \
++									 _PLANE_POST_CSC_GAMC_DATA_2(pipe))
++
++#define _PLANE_PRE_CSC_GAMC_INDEX_ENH_1_A	0x701d0
++#define _PLANE_PRE_CSC_GAMC_INDEX_ENH_1_B	0x711d0
++#define _PLANE_PRE_CSC_GAMC_INDEX_ENH_2_A	0x702d0
++#define _PLANE_PRE_CSC_GAMC_INDEX_ENH_2_B	0x712d0
++#define _PLANE_PRE_CSC_GAMC_INDEX_ENH_1(pipe)		_PIPE(pipe, _PLANE_PRE_CSC_GAMC_INDEX_ENH_1_A, \
++							      _PLANE_PRE_CSC_GAMC_INDEX_ENH_1_B)
++#define _PLANE_PRE_CSC_GAMC_INDEX_ENH_2(pipe)		_PIPE(pipe, _PLANE_PRE_CSC_GAMC_INDEX_ENH_2_A, \
++							      _PLANE_PRE_CSC_GAMC_INDEX_ENH_2_B)
++#define PLANE_PRE_CSC_GAMC_INDEX_ENH(pipe, plane, i)	_MMIO_PLANE_GAMC(plane, i, _PLANE_PRE_CSC_GAMC_INDEX_ENH_1(pipe), \
++									 _PLANE_PRE_CSC_GAMC_INDEX_ENH_2(pipe))
++#define  PLANE_PAL_PREC_AUTO_INCREMENT          REG_BIT(10)
++
++#define _PLANE_PRE_CSC_GAMC_DATA_ENH_1_A	0x701d4
++#define _PLANE_PRE_CSC_GAMC_DATA_ENH_1_B	0x711d4
++#define _PLANE_PRE_CSC_GAMC_DATA_ENH_2_A	0x702d4
++#define _PLANE_PRE_CSC_GAMC_DATA_ENH_2_B	0x712d4
++#define _PLANE_PRE_CSC_GAMC_DATA_ENH_1(pipe)		_PIPE(pipe, _PLANE_PRE_CSC_GAMC_DATA_ENH_1_A, \
++							      _PLANE_PRE_CSC_GAMC_DATA_ENH_1_B)
++#define _PLANE_PRE_CSC_GAMC_DATA_ENH_2(pipe)		_PIPE(pipe, _PLANE_PRE_CSC_GAMC_DATA_ENH_2_A, \
++							      _PLANE_PRE_CSC_GAMC_DATA_ENH_2_B)
++#define PLANE_PRE_CSC_GAMC_DATA_ENH(pipe, plane, i)	_MMIO_PLANE_GAMC(plane, i, _PLANE_PRE_CSC_GAMC_DATA_ENH_1(pipe), \
++									 _PLANE_PRE_CSC_GAMC_DATA_ENH_2(pipe))
++
++#define _PLANE_PRE_CSC_GAMC_INDEX_1_A		0x704d0
++#define _PLANE_PRE_CSC_GAMC_INDEX_1_B		0x714d0
++#define _PLANE_PRE_CSC_GAMC_INDEX_2_A		0x705d0
++#define _PLANE_PRE_CSC_GAMC_INDEX_2_B		0x715d0
++#define _PLANE_PRE_CSC_GAMC_INDEX_1(pipe)		_PIPE(pipe, _PLANE_PRE_CSC_GAMC_INDEX_1_A, \
++							      _PLANE_PRE_CSC_GAMC_INDEX_1_B)
++#define _PLANE_PRE_CSC_GAMC_INDEX_2(pipe)		_PIPE(pipe, _PLANE_PRE_CSC_GAMC_INDEX_2_A, \
++							      _PLANE_PRE_CSC_GAMC_INDEX_2_B)
++#define PLANE_PRE_CSC_GAMC_INDEX(pipe, plane, i)	_MMIO_PLANE_GAMC(plane, i, _PLANE_PRE_CSC_GAMC_INDEX_1(pipe), \
++									 _PLANE_PRE_CSC_GAMC_INDEX_2(pipe))
++
++#define _PLANE_PRE_CSC_GAMC_DATA_1_A		0x704d4
++#define _PLANE_PRE_CSC_GAMC_DATA_1_B		0x714d4
++#define _PLANE_PRE_CSC_GAMC_DATA_2_A		0x705d4
++#define _PLANE_PRE_CSC_GAMC_DATA_2_B		0x715d4
++#define _PLANE_PRE_CSC_GAMC_DATA_1(pipe)		_PIPE(pipe, _PLANE_PRE_CSC_GAMC_DATA_1_A, \
++							      _PLANE_PRE_CSC_GAMC_DATA_1_B)
++#define _PLANE_PRE_CSC_GAMC_DATA_2(pipe)		_PIPE(pipe, _PLANE_PRE_CSC_GAMC_DATA_2_A, \
++							      _PLANE_PRE_CSC_GAMC_DATA_2_B)
++#define PLANE_PRE_CSC_GAMC_DATA(pipe, plane, i)		_MMIO_PLANE_GAMC(plane, i, _PLANE_PRE_CSC_GAMC_DATA_1(pipe), \
++									 _PLANE_PRE_CSC_GAMC_DATA_2(pipe))
+ 
+ #define _PLANE_CSC_RY_GY_1_A			0x70210
+ #define _PLANE_CSC_RY_GY_2_A			0x70310
+--- a/drivers/gpu/drm/xe/Makefile
++++ b/drivers/gpu/drm/xe/Makefile
+@@ -233,6 +233,8 @@
+ 	i915-display/intel_cdclk.o \
+ 	i915-display/intel_cmtg.o \
+ 	i915-display/intel_color.o \
++	i915-display/intel_colorop.o \
++	i915-display/intel_color_pipeline.o \
+ 	i915-display/intel_combo_phy.o \
+ 	i915-display/intel_connector.o \
+ 	i915-display/intel_crtc.o \
+--- a/drivers/gpu/drm/i915/display/intel_cursor.c
++++ b/drivers/gpu/drm/i915/display/intel_cursor.c
+@@ -1079,6 +1079,7 @@
+ 
+ 	zpos = DISPLAY_RUNTIME_INFO(display)->num_sprites[pipe] + 1;
+ 	drm_plane_create_zpos_immutable_property(&cursor->base, zpos);
++	drm_plane_create_color_pipeline_property(&cursor->base, NULL, 0);
+ 
+ 	if (DISPLAY_VER(display) >= 12)
+ 		drm_plane_enable_fb_damage_clips(&cursor->base);

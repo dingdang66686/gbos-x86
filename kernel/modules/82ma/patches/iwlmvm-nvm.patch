@@ -1,0 +1,26 @@
+--- a/drivers/net/wireless/intel/iwlwifi/mvm/nvm.c
++++ b/drivers/net/wireless/intel/iwlwifi/mvm/nvm.c
+@@ -532,6 +532,10 @@
+ 	return resp_cp;
+ }
+ 
++static char mcc_override[4] = "";
++module_param_string(mcc_override, mcc_override, sizeof(mcc_override), 0644);
++MODULE_PARM_DESC(mcc_override, "Fallback 2-letter regulatory country code when BIOS/FW returns 00");
++
+ int iwl_mvm_init_mcc(struct iwl_mvm *mvm)
+ {
+ 	bool tlv_lar;
+@@ -581,6 +585,12 @@
+ 					     MCC_SOURCE_BIOS, NULL);
+ 		if (IS_ERR_OR_NULL(regd))
+ 			return -EIO;
++	} else if (mcc_override[0] && mcc_override[1] && regd->alpha2[0] == '0' && regd->alpha2[1] == '0') {
++		struct ieee80211_regdomain *ov = iwl_mvm_get_regdomain(mvm->hw->wiphy, mcc_override, MCC_SOURCE_BIOS, NULL);
++		if (!IS_ERR_OR_NULL(ov)) {
++			kfree(regd);
++			regd = ov;
++		}
+ 	}
+ 
+ 	retval = regulatory_set_wiphy_regd_sync(mvm->hw->wiphy, regd);
