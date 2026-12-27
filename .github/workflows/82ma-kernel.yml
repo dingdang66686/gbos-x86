@@ -1,0 +1,62 @@
+name: 82MA full kernel
+on:
+  push:
+    branches: [lab/82ma-kernel]
+    paths: ['kernel/**', '.github/workflows/82ma-kernel.yml', 'usb/stage0_init.sh', 'usb/out/BOOTX64.EFI', 'usb/make_initramfs.py', 'lapis/qemu/cpio_tree.py', 'tools/extract_ikconfig.py']
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /kernel/
+            /usb/stage0_init.sh
+            /usb/make_initramfs.py
+            /usb/out/BOOTX64.EFI
+            /lapis/qemu/cpio_tree.py
+            /tools/extract_ikconfig.py
+      - name: Prepare disposable runner
+        run: |
+          sudo mkdir /build
+          sudo chown "$USER" /build
+          sudo ln -s "$PWD" /host
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends flex bison bc libssl-dev libelf-dev cpio kmod rsync lz4 zstd dwarves busybox-static qemu-system-x86 seabios
+          install -D /bin/busybox kernel/out/busybox
+          df -h /build
+      - uses: actions/cache/restore@v4
+        id: inputs
+        with:
+          path: /build/inputs
+          key: kernel-inputs-v1-${{ hashFiles('kernel/ci/inputs.sh') }}
+      - name: Prepare Android common, Clang and KernelSU
+        run: bash kernel/ci/inputs.sh
+      - uses: actions/cache/save@v4
+        if: steps.inputs.outputs.cache-hit != 'true'
+        with:
+          path: /build/inputs
+          key: ${{ steps.inputs.outputs.cache-primary-key }}
+      - name: Build EFI kernel, stage0 and modules
+        run: bash kernel/ci/full.sh
+      - name: Verify SDK and package
+        run: bash kernel/ci/package.sh
+      - name: Boot-test ISA emulation
+        run: |
+          sed s/r584948c/r584948b/g kernel/isa_emu_test/build_test.sh | bash -e
+          python3 kernel/isa_emu_test/run_isa_qemu.py /build/dist/BOOTX64.EFI || {
+            tail -80 kernel/isa_emu_test/last_isa.log
+            exit 1
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 82ma-kernel-${{ github.sha }}
+          path: /build/dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
