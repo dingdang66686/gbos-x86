@@ -4,11 +4,31 @@
  */
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <string_view>
 
 namespace android::hardware::sensors::V2_1::subhal::implementation {
+
+// 82MA ISH report 1 sometimes starts with all three axes at -2000 deg/s.
+// Raw HID units are 1e-5 deg/s. Allow 5 deg/s of bias around that signature.
+// Only the first complete sample after an enable is eligible, even if valid.
+class Lenovo82MAGyroStartup {
+  public:
+    void arm() { pending.store(true); }
+
+    bool reject(double x, double y, double z) {
+        if (!pending.load() || !pending.exchange(false)) return false;
+        const auto matches = [](double raw) {
+            return raw >= -200500000 && raw <= -199500000;
+        };
+        return matches(x) && matches(y) && matches(z);
+    }
+
+  private:
+    std::atomic_bool pending{false};
+};
 
 struct ProvisionalAxisMapping {
     int64_t xMap;
@@ -24,12 +44,12 @@ inline bool isHidMotionSensor(std::string_view name) {
 }
 
 /*
- * Latitude 7320 axis mappings. The accelerometer's was derived from Windows pose captures and
+ * Latitude 7320 and 82MA axis mappings. The accelerometer's was derived from Windows pose captures and
  * confirmed by auto-rotation: HID (like Windows) reports gravity with the opposite sign to
  * Android (-1 g on the axis facing up) on the same axes, so all three are negated. Angular
  * velocity has no such sign convention difference, so the gyroscope keeps the axes unchanged.
  */
-inline ProvisionalAxisMapping latitude7320ProvisionalAxisMapping(std::string_view name = "accel_3d") {
+inline ProvisionalAxisMapping hidProfileAxisMapping(std::string_view name = "accel_3d") {
     if (name == "gyro_3d") return {0, 1, 2, false, false, false};
     return {0, 1, 2, true, true, true};
 }

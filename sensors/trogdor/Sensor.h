@@ -28,6 +28,7 @@
 #include "SensorThread.h"
 #include "V2_0/ScopedWakelock.h"
 #include "iio_utils.h"
+#include "hid_iio_support.h"
 #include "sensor_hal_configuration_V1_0.h"
 
 #define NUM_OF_CHANNEL_SUPPORTED 4
@@ -128,6 +129,7 @@ class HWSensorBase : public SensorBase {
     static constexpr uint8_t ROTATION_Y_IDX = 1;
     static constexpr uint8_t ROTATION_Z_IDX = 2;
 
+    Lenovo82MAGyroStartup mGyroStartup;
     ssize_t mScanSize;
     struct pollfd mPollFdIio = {-1, 0, 0};
     std::vector<uint8_t> mSensorRawData;

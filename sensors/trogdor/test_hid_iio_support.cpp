@@ -19,9 +19,10 @@ using android::hardware::sensors::V2_1::subhal::implementation::decode_scan_valu
 using android::hardware::sensors::V2_1::subhal::implementation::enable_sensor;
 using android::hardware::sensors::V2_1::subhal::implementation::convertIioTimestampToBoottime;
 using android::hardware::sensors::V2_1::subhal::implementation::isHidMotionSensor;
-using android::hardware::sensors::V2_1::subhal::implementation::isLatitude7320Dmi;
+using android::hardware::sensors::V2_1::subhal::implementation::HidProfile;
+using android::hardware::sensors::V2_1::subhal::implementation::hidProfileForDmi;
 using android::hardware::sensors::V2_1::subhal::implementation::load_iio_devices;
-using android::hardware::sensors::V2_1::subhal::implementation::latitude7320ProvisionalAxisMapping;
+using android::hardware::sensors::V2_1::subhal::implementation::hidProfileAxisMapping;
 using android::hardware::sensors::V2_1::subhal::implementation::parse_scan_type;
 using android::hardware::sensors::V2_1::subhal::implementation::scale_iio_value;
 using android::hardware::sensors::V2_1::subhal::implementation::scan_elements;
@@ -37,23 +38,45 @@ using android::hardware::sensors::V2_1::subhal::implementation::light_sensor_dat
 using android::hardware::sensors::V2_1::subhal::implementation::read_illuminance_lux;
 
 int main() {
+    // Replay 82MA HID report 1 after idle, quick reopen, and another idle.
+    android::hardware::sensors::V2_1::subhal::implementation::Lenovo82MAGyroStartup startup;
+    assert(!startup.reject(-200026691, -199930883, -199987200));
+    startup.arm();
+    assert(startup.reject(-200026691, -199930883, -199987200));
+    assert(!startup.reject(29649, 33912, 32522));
+    assert(!startup.reject(-200026691, -199930883, -199987200));
+    startup.arm();
+    assert(!startup.reject(35752, 33912, 32522));
+    assert(!startup.reject(-199972993, -199877128, -199933309));
+    startup.arm();
+    assert(startup.reject(-199972993, -199877128, -199933309));
+    startup.arm();
+    assert(!startup.reject(-200000000, -200000000, 0));
+    startup.arm();
+    assert(!startup.reject(200000000, 200000000, 200000000));
+
     assert(isHidMotionSensor("accel_3d"));
     assert(isHidMotionSensor("gyro_3d"));
     assert(!isHidMotionSensor("cros-ec-accel"));
     assert(!isHidMotionSensor("accel_3d_extra"));
-    assert(isLatitude7320Dmi("Dell Inc.", "Latitude 7320 Detachable", "0TNW0H"));
-    assert(!isLatitude7320Dmi("Dell Inc.", "Latitude 7320", "0TNW0H"));
-    assert(!isLatitude7320Dmi("Dell Inc.", "Latitude 7320 Detachable", "OTHER"));
-    const auto provisionalMapping = latitude7320ProvisionalAxisMapping();
+    assert(HidProfile::Latitude7320 == hidProfileForDmi("Dell Inc.", "Latitude 7320 Detachable", "0TNW0H"));
+    assert(HidProfile::None == hidProfileForDmi("Dell Inc.", "Latitude 7320", "0TNW0H"));
+    assert(HidProfile::None == hidProfileForDmi("Dell Inc.", "Latitude 7320 Detachable", "OTHER"));
+    const auto duet = hidProfileForDmi("LENOVO", "82MA", "LNVNB161216");
+    assert(duet == HidProfile::Lenovo82MA);
+    assert(hidProfileForDmi("LENOVO", "82MA", "OTHER") == HidProfile::None);
+    assert(hidProfileForDmi("LENOVO", "OTHER", "LNVNB161216") == HidProfile::None);
+    assert(hidProfileForDmi("OTHER", "82MA", "LNVNB161216") == HidProfile::None);
+    const auto provisionalMapping = hidProfileAxisMapping();
     assert(provisionalMapping.xMap == 0 && provisionalMapping.yMap == 1 &&
            provisionalMapping.zMap == 2);
     assert(provisionalMapping.xNegate && provisionalMapping.yNegate &&
            provisionalMapping.zNegate);
     // Gyroscope: same axes as the accelerometer, no gravity sign convention to undo.
-    const auto gyroMapping = latitude7320ProvisionalAxisMapping("gyro_3d");
+    const auto gyroMapping = hidProfileAxisMapping("gyro_3d");
     assert(gyroMapping.xMap == 0 && gyroMapping.yMap == 1 && gyroMapping.zMap == 2);
     assert(!gyroMapping.xNegate && !gyroMapping.yNegate && !gyroMapping.zNegate);
-    assert(latitude7320ProvisionalAxisMapping("accel_3d").xNegate);
+    assert(hidProfileAxisMapping("accel_3d").xNegate);
     assert(std::string(hidSamplingFrequencyAttribute("gyro_3d")) == "in_anglvel_sampling_frequency");
     assert(std::string(hidSamplingFrequencyAttribute("accel_3d")) == "in_accel_sampling_frequency");
     // Light: lux = (raw + offset) * scale, clamped at 0; reports past both 1 lux and 2%.
@@ -180,13 +203,24 @@ int main() {
     assert(load_iio_devices(profileRoot.string(), &profiled,
                             [](iio_device_data* sensor) {
                                 return isHidMotionSensor(sensor->name);
-                            }, true) == 0);
+                            }, HidProfile::Latitude7320) == 0);
     assert(profiled.size() == 1);
     assert(profiled[0].name == "accel_3d");
-    assert(profiled[0].provisional_latitude7320_profile);
+    assert(profiled[0].hasHidProfile());
     assert(profiled[0].resolution == 1.0f && profiled[0].max_range == 2000000);
     assert(profiled[0].sampling_freq_avl.size() == 1 &&
            profiled[0].sampling_freq_avl[0] == 10.0);
+    std::ofstream(profileGyro / "in_anglvel_sampling_frequency") << "10\n";
+    std::vector<iio_device_data> duetSensors;
+    assert(load_iio_devices(profileRoot.string(), &duetSensors,
+                            [](iio_device_data* dev) { return isHidMotionSensor(dev->name); },
+                            duet) == 0);
+    assert(duetSensors.size() == 2);
+    for (const auto& sensor : duetSensors) {
+        assert(sensor.profile == duet && sensor.sampling_freq_avl == std::vector<double>{10});
+        if (sensor.name == "accel_3d") assert(sensor.max_range == 4000000);
+        if (sensor.name == "gyro_3d") assert(std::abs(sensor.max_range * sensor.scale - 34.906585) < 0.01);
+    }
     std::vector<iio_device_data> unprofiled;
     assert(load_iio_devices(profileRoot.string(), &unprofiled,
                             [](iio_device_data* sensor) {
@@ -227,9 +261,9 @@ int main() {
     std::vector<iio_device_data> gyros;
     assert(load_iio_devices(gyroRoot.string(), &gyros,
                             [](iio_device_data* sensor) { return isHidMotionSensor(sensor->name); },
-                            true) == 0);
+                            HidProfile::Latitude7320) == 0);
     assert(gyros.size() == 1 && gyros[0].name == "gyro_3d");
-    assert(gyros[0].provisional_latitude7320_profile);
+    assert(gyros[0].hasHidProfile());
     assert(gyros[0].sampling_freq_avl.size() == 1 && gyros[0].sampling_freq_avl[0] == 10.0);
     const double gyroFullScale = gyros[0].max_range * static_cast<double>(gyros[0].scale);
     assert(gyroFullScale > kProvisionalGyroFullScaleRadPerSec * 0.999 &&

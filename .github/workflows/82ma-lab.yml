@@ -1,0 +1,76 @@
+name: 82MA build experiments
+on:
+  push:
+    branches: [lab/82ma-ci]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  components:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /sensors/trogdor/
+            /tools/build_static_rro.py
+            /tools/build_82ma_overlays.sh
+            /tools/82ma/
+            /kernel/hid_duet7/
+      - name: Build and verify two test overlays with disposable keys
+        run: |
+          mkdir -p usb/display
+          export PATH=/usr/bin:$PATH
+          sh tools/build_82ma_overlays.sh
+          sh tools/build_82ma_overlays.sh --check
+      - name: Compile and replay HID and sensor tests
+        run: |
+          gcc -std=c11 -Wall -Werror kernel/hid_duet7/test-map.c -o "$RUNNER_TEMP/map"
+          "$RUNNER_TEMP/map"
+          g++ -std=c++17 -Isensors/trogdor/tests/include -Isensors/trogdor \
+            sensors/trogdor/test_hid_iio_support.cpp sensors/trogdor/iio_utils.cpp -o "$RUNNER_TEMP/iio"
+          "$RUNNER_TEMP/iio"
+          python3 tools/82ma/test_release.py
+  hid:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /kernel/modules/82ma/hid-standard.sh
+            /kernel/isa_emu_patch/hid_lenovo_duet7_bt.py
+            /kernel/hid_duet7/hid-duet7-map.h
+            /tools/extract_ikconfig.py
+            /usb/out/BOOTX64.EFI
+      - name: Fetch the pinned Android common kernel
+        run: |
+          set -euo pipefail
+          rev=3938c8d97142d5cf31543aa96f864a2cf832dda0
+          src="$RUNNER_TEMP/common"
+          git init -q "$src"
+          git -C "$src" fetch --depth=1 --no-tags https://android.googlesource.com/kernel/common "$rev"
+          git -C "$src" checkout --detach FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$rev"
+      - name: Compile the modular standard HID callback
+        run: |
+          set -euo pipefail
+          if ! test -f /usr/include/gelf.h || ! command -v flex || ! command -v bison; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libelf-dev flex bison
+          fi
+          bash kernel/modules/82ma/hid-standard.sh "$RUNNER_TEMP/common" "$RUNNER_TEMP/hid-out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hid-standard-object-only
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/hid-out/hid.diff
+            ${{ runner.temp }}/hid-out/hid.symbols
+            ${{ runner.temp }}/hid-out/drivers/hid/hid-multitouch.o

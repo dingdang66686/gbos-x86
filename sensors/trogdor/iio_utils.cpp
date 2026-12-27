@@ -234,29 +234,33 @@ static int get_sensor_name(const std::string& device_dir, std::string* name) {
     return sysfs_read_str(filename, name);
 }
 
-bool isLatitude7320Dmi(const std::string& sys_vendor, const std::string& product_name,
+HidProfile hidProfileForDmi(const std::string& sys_vendor, const std::string& product_name,
                        const std::string& board_name) {
-    return sys_vendor == "Dell Inc." && product_name == "Latitude 7320 Detachable" &&
-           board_name == "0TNW0H";
+    if (sys_vendor == "Dell Inc." && product_name == "Latitude 7320 Detachable" &&
+        board_name == "0TNW0H") return HidProfile::Latitude7320;
+    if (sys_vendor == "LENOVO" && product_name == "82MA" && board_name == "LNVNB161216")
+        return HidProfile::Lenovo82MA;
+    return HidProfile::None;
 }
 
-bool isLatitude7320System() {
+HidProfile systemHidProfile() {
     std::string sys_vendor;
     std::string product_name;
     std::string board_name;
     if (sysfs_read_str("/sys/class/dmi/id/sys_vendor", &sys_vendor) ||
         sysfs_read_str("/sys/class/dmi/id/product_name", &product_name) ||
         sysfs_read_str("/sys/class/dmi/id/board_name", &board_name)) {
-        return false;
+        return HidProfile::None;
     }
-    return isLatitude7320Dmi(sys_vendor, product_name, board_name);
+    return hidProfileForDmi(sys_vendor, product_name, board_name);
 }
 
-bool applyProvisionalLatitude7320Range(iio_device_data* sensor) {
-    if (!sensor || !sensor->provisional_latitude7320_profile) return false;
+bool applyHidProfileRange(iio_device_data* sensor) {
+    if (!sensor || !sensor->hasHidProfile()) return false;
     if (sensor->name == "accel_3d") {
         sensor->resolution = 1.0f;
-        sensor->max_range = 2000000;
+        // 82MA previously advertised about 4 g. Both fallbacks are metadata only.
+        sensor->max_range = sensor->profile == HidProfile::Lenovo82MA ? 4000000 : 2000000;
         return true;
     }
     if (sensor->name == "gyro_3d" && std::isfinite(sensor->scale) && sensor->scale > 0) {
@@ -365,7 +369,7 @@ static int get_sensor_scale(const std::string& device_dir, float* scale) {
 }
 
 int load_iio_devices(std::string iio_dir, std::vector<iio_device_data>* iio_data,
-                     DeviceFilterFunction filter, bool latitude7320_profile) {
+                     DeviceFilterFunction filter, HidProfile profile) {
     DirPtr dp(nullptr, closedir);
     const struct dirent* ent;
     int err;
@@ -392,8 +396,7 @@ int load_iio_devices(std::string iio_dir, std::vector<iio_device_data>* iio_data
 
         if (!filter(&iio_dev_data)) continue;
 
-        iio_dev_data.provisional_latitude7320_profile =
-                latitude7320_profile && isHidMotionSensor(iio_dev_data.name);
+        if (isHidMotionSensor(iio_dev_data.name)) iio_dev_data.profile = profile;
         ALOGI("found sensor %s at path %s", iio_dev_data.name.c_str(), path_device.c_str());
         err = get_sampling_frequency_available(iio_dev_data.sysfspath,
                                                &iio_dev_data.sampling_freq_avl);
@@ -403,13 +406,13 @@ int load_iio_devices(std::string iio_dir, std::vector<iio_device_data>* iio_data
             continue;
         }
 
-        if (iio_dev_data.provisional_latitude7320_profile) {
+        if (iio_dev_data.hasHidProfile()) {
             float current_frequency = 0.0f;
             err = sysfs_read_float(iio_dev_data.sysfspath + "/" +
                                            hidSamplingFrequencyAttribute(iio_dev_data.name),
                                    &current_frequency);
             if (err || !std::isfinite(current_frequency) || current_frequency <= 0.0f) {
-                ALOGE("No valid current sampling frequency for provisional Latitude 7320 "
+                ALOGE("No valid current sampling frequency for provisional HID "
                       "sensor %s", path_device.c_str());
                 continue;
             }
@@ -441,10 +444,11 @@ int load_iio_devices(std::string iio_dir, std::vector<iio_device_data>* iio_data
                                &iio_dev_data.max_range);
         if (err || !std::isfinite(iio_dev_data.resolution) ||
             iio_dev_data.resolution <= 0.0f || iio_dev_data.max_range <= 0) {
-            if (err == -ENOENT && applyProvisionalLatitude7320Range(&iio_dev_data)) {
-                ALOGW("Using provisional Latitude 7320 %s range (%s); configured full-scale "
+            if (err == -ENOENT && applyHidProfileRange(&iio_dev_data)) {
+                ALOGW("Using provisional HID %s range (%s); configured full-scale "
                       "is unverified", iio_dev_data.name.c_str(),
-                      iio_dev_data.name == "gyro_3d" ? "2000 deg/s" : "2 g");
+                      iio_dev_data.name == "gyro_3d" ? "2000 deg/s" :
+                      (profile == HidProfile::Lenovo82MA ? "4 g" : "2 g"));
                 err = 0;
             } else if (isHidMotionSensor(iio_dev_data.name)) {
                 ALOGE("No valid IIO range for HID sensor %s", path_device.c_str());

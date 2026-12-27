@@ -109,7 +109,7 @@ Result HWSensorBase::batch(int64_t samplingPeriodNs) {
     if (mSamplingPeriodNs != samplingPeriodNs) {
         if (mIsEnabled) {
             double sampling_frequency = 1e9 / static_cast<double>(samplingPeriodNs);
-            if (!mIioData.provisional_latitude7320_profile) {
+            if (!mIioData.hasHidProfile()) {
                 if (sampling_frequency < 20.0) {
                     sampling_frequency = 20.0;
                 }
@@ -150,19 +150,21 @@ Result HWSensorBase::activate(bool enable) {
     std::unique_lock<std::mutex> lock(mSensorThread.lock());
     if (mIsEnabled != enable) {
         if (enable) {
+            if (mIioData.profile == HidProfile::Lenovo82MA && mIioData.name == "gyro_3d")
+                mGyroStartup.arm();
             if (enable_sensor(mIioData.sysfspath, true) != 0) {
                 ALOGE("Cannot enable IIO buffer for %s", mIioData.name.c_str());
                 return Result::INVALID_OPERATION;
             }
             double sampling_frequency = 25.0;
-            if (mIioData.provisional_latitude7320_profile &&
+            if (mIioData.hasHidProfile() &&
                 !mIioData.sampling_freq_avl.empty()) {
                 sampling_frequency = mIioData.sampling_freq_avl.front();
             }
             if (mSamplingPeriodNs > 0) {
                 sampling_frequency = 1e9 / static_cast<double>(mSamplingPeriodNs.load());
             }
-            if (!mIioData.provisional_latitude7320_profile) {
+            if (!mIioData.hasHidProfile()) {
                 if (sampling_frequency < 20.0) {
                     sampling_frequency = 20.0;
                 }
@@ -248,7 +250,7 @@ static bool iioTimestampToBoottime(int64_t timestampNs, int64_t* boottimeNs) {
 }
 
 bool HWSensorBase::processScanData(const uint8_t* data, Event* evt) {
-    std::array<float, NUM_OF_DATA_CHANNELS> channelData = {0.0f, 0.0f, 0.0f};
+    std::array<double, NUM_OF_DATA_CHANNELS> raw{};
     evt->sensorHandle = mSensorInfo.sensorHandle;
     evt->sensorType = mSensorInfo.type;
 
@@ -273,10 +275,18 @@ bool HWSensorBase::processScanData(const uint8_t* data, Event* evt) {
                 ALOGE("Invalid IIO scan channel %s", mIioData.channelInfo[i].name.c_str());
                 return false;
             }
-            channelData[chanIdx] = static_cast<float>(scale_iio_value(mIioData, val));
+            raw[chanIdx] = val;
         }
         offset += storageBytes;
     }
+
+    if (mGyroStartup.reject(raw[0], raw[1], raw[2])) {
+        ALOGI("82MA gyro: discarded near-negative-full-scale startup sample");
+        return false;
+    }
+    std::array<float, NUM_OF_DATA_CHANNELS> channelData{};
+    for (size_t i = 0; i < raw.size(); ++i)
+        channelData[i] = static_cast<float>(scale_iio_value(mIioData, raw[i]));
 
     evt->u.vec3.x = getChannelData(channelData, mXMap, mXNegate);
     evt->u.vec3.y = getChannelData(channelData, mYMap, mYNegate);
@@ -588,8 +598,8 @@ HWSensorBase::HWSensorBase(int32_t sensorHandle, ISensorsEventCallback* callback
     mSensorInfo.maxRange = data.max_range * data.scale;
     mSensorInfo.power = 0;
     mIioData = data;
-    if (data.provisional_latitude7320_profile) {
-        const auto mapping = latitude7320ProvisionalAxisMapping(data.name);
+    if (data.hasHidProfile()) {
+        const auto mapping = hidProfileAxisMapping(data.name);
         mXMap = mapping.xMap;
         mYMap = mapping.yMap;
         mZMap = mapping.zMap;

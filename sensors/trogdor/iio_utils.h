@@ -57,6 +57,8 @@ struct iio_info_channel {
     bool sign;
 };
 
+enum class HidProfile { None, Latitude7320, Lenovo82MA };
+
 struct iio_device_data {
     std::string name;
     std::string sysfspath;
@@ -68,16 +70,17 @@ struct iio_device_data {
     std::vector<double> sampling_freq_avl;
     uint8_t iio_dev_num;
     int64_t max_range;
-    bool provisional_latitude7320_profile = false;
+    HidProfile profile = HidProfile::None;
+    bool hasHidProfile() const { return profile != HidProfile::None; }
 };
 
 using DeviceFilterFunction = std::function<bool(iio_device_data*)>;
 
 int load_iio_devices(std::string iio_dir, std::vector<iio_device_data>* iio_data,
-                     DeviceFilterFunction filter, bool latitude7320_profile = false);
-bool isLatitude7320Dmi(const std::string& sys_vendor, const std::string& product_name,
+                     DeviceFilterFunction filter, HidProfile profile = HidProfile::None);
+HidProfile hidProfileForDmi(const std::string& sys_vendor, const std::string& product_name,
                        const std::string& board_name);
-bool isLatitude7320System();
+HidProfile systemHidProfile();
 
 /* Ambient light sensor read by polling sysfs (HID "als": in_illuminance_raw/_scale/_offset). */
 struct light_sensor_data {
@@ -89,7 +92,7 @@ struct light_sensor_data {
 int find_light_sensor(const std::string& iio_dir, light_sensor_data* light);
 /* Current illuminance in lux (raw read from the sensor hub, then offset and scale). */
 int read_illuminance_lux(const light_sensor_data& light, double* lux);
-bool applyProvisionalLatitude7320Range(iio_device_data* sensor);
+bool applyHidProfileRange(iio_device_data* sensor);
 int scan_elements(const std::string& device_dir, struct iio_device_data* iio_data);
 int parse_scan_type(const std::string& type, iio_info_channel* channel);
 int decode_scan_value(const iio_info_channel& channel, const uint8_t* data,
