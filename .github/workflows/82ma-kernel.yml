@@ -2,7 +2,7 @@ name: 82MA full kernel
 on:
   push:
     branches: [lab/82ma-kernel]
-    paths: ['kernel/**', 'tools/ipu6hal/psys/**', '.github/workflows/82ma-kernel.yml', 'usb/stage0_init.sh', 'usb/out/BOOTX64.EFI', 'usb/make_initramfs.py', 'lapis/qemu/cpio_tree.py', 'tools/extract_ikconfig.py']
+    paths: ['kernel/**', 'usb/hwdetect.sh', 'usb/hook.sh', 'tools/test_82ma_display.sh', 'tools/ipu6hal/psys/**', '.github/workflows/82ma-kernel.yml', 'usb/stage0_init.sh', 'usb/out/BOOTX64.EFI', 'usb/make_initramfs.py', 'lapis/qemu/cpio_tree.py', 'tools/extract_ikconfig.py']
 permissions:
   contents: read
 jobs:
@@ -22,6 +22,9 @@ jobs:
             /usb/out/BOOTX64.EFI
             /lapis/qemu/cpio_tree.py
             /tools/extract_ikconfig.py
+            /tools/test_82ma_display.sh
+            /usb/hook.sh
+            /usb/hwdetect.sh
       - name: Prepare disposable runner
         run: |
           sudo mkdir /build
@@ -47,20 +50,6 @@ jobs:
         run: bash kernel/ci/full.sh
       - name: Verify SDK and package
         run: bash kernel/ci/package.sh
-      - name: Boot-test ISA emulation
-        run: |
-          sed s/r584948c/r584948b/g kernel/isa_emu_test/build_test.sh | bash -e
-          python3 kernel/isa_emu_test/run_isa_qemu.py /build/dist/BOOTX64.EFI || {
-            tail -80 kernel/isa_emu_test/last_isa.log
-            exit 1
-          }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: 82ma-kernel-${{ github.sha }}
-          path: /build/dist/
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
       - name: Rebuild 82MA drivers with the exported SDK
         run: |
           set -euo pipefail
@@ -71,13 +60,21 @@ jobs:
           mkdir /build/ack
           git -C /build/inputs/common.git archive 3938c8d97142d5cf31543aa96f864a2cf832dda0 drivers/gpu/drm/{xe,i915} drivers/hid drivers/media/{pci/intel,i2c/ov5675.c} drivers/platform/x86/intel/int3472 drivers/net/wireless/intel/iwlwifi net/bluetooth include/linux/platform_data/x86/int3472.h | tar xf - -C /build/ack
           bash kernel/ci/device.sh /build/dist /build/ack /build/inputs/clang-r584948b /build/intel /build/device
+      - name: Sign and integrate modules, rebuild stage0 and relink EFI
+        run: bash kernel/ci/integrate.sh
+      - name: Test embedded drivers
+        run: python3 kernel/isa_emu_test/run_profile_qemu.py /build/dist/BOOTX64.EFI
+      - name: Boot-test ISA emulation
+        run: |
+          sed s/r584948c/r584948b/g kernel/isa_emu_test/build_test.sh | bash -e
+          python3 kernel/isa_emu_test/run_isa_qemu.py /build/dist/BOOTX64.EFI || {
+            tail -80 kernel/isa_emu_test/last_isa.log
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: 82ma-drivers-${{ github.sha }}
-          path: |
-            /build/device/device-modules.tar.gz
-            /build/device/result/abi.tsv
-            /build/device/result/gbos-build-id
+          name: 82ma-integrated-${{ github.sha }}
+          path: /build/dist/
           if-no-files-found: error
           retention-days: 7
           compression-level: 0

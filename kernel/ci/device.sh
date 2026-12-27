@@ -75,4 +75,3 @@ python3 "$here/verify-device.py" "$tree" "$here"
 cp "$dist/gbos-build-id" result/
 sha256sum < "$dist/Module.symvers" > result/symvers.sha256
 (cd result && sha256sum *.ko *.tsv gbos-build-id symvers.sha256 > SHA256SUMS && sha256sum -c SHA256SUMS)
-tar -C result --sort=name --mtime=@0 --owner=0 --group=0 -czf device-modules.tar.gz .

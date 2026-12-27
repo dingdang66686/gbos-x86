@@ -1864,6 +1864,28 @@ if [ "$DEVICE_SERIAL" = "auto" ]; then
 fi
 DROP='^ro.boot.hypervisor.protected_vm.supported=|^ro.surface_flinger.has_wide_color_display=|^ro.surface_flinger.has_HDR_display='
 [ "$GPU_SW" = 1 ] && DROP="$DROP|^ro.surface_flinger.supports_background_blur=|^persist.sys.sf.disable_blurs=|^ro.launcher.blur.appLaunch=|^ro.vendor.hwc.use_overlay_planes=|^vendor.hwc.drm.use_overlay_planes=|^vendor.hwc.drm.scale_with_gpu=|^vendor.hwc.drm.enable_color_pipeline=|^ro.hwui.use_vulkan=|^ro.surface_flinger.default_composition_pixel_format=|^debug.renderengine.backend=|^debug.renderengine.graphite=|^debug.renderengine.graphite_desktop_optin=|^debug.renderengine.vulkan=|^ro.hwui.render_ahead=|^ro.surface_flinger.max_frame_buffer_acquired_buffers=|^debug.sf.enable_gl_backpressure="   # blur on the CPU is far too slow
+# Decide display capabilities independently of the SF RenderEngine backend.
+GBOS_XE_COLOR=vendor
+if [ "$GPU_SW" != 1 ]; then
+  _xe_sys=${SYSFS:-/sys}
+  if [ "$(cat "$_xe_sys/class/dmi/id/sys_vendor" 2>/dev/null)" = LENOVO ] &&
+     [ "$(cat "$_xe_sys/class/dmi/id/product_name" 2>/dev/null)" = 82MA ] &&
+     [ "$(cat "$_xe_sys/bus/pci/drivers/xe/0000:00:02.0/device" 2>/dev/null)" = 0x9a49 ]; then
+    GBOS_XE_COLOR=compat
+    case "${XE_82MA_COLOR:-auto}" in
+      vendor) GBOS_XE_COLOR=vendor ;;
+      auto)
+        # Only the LUT-tail build passed the 252 ramp. Never enable colorops by PCI ID alone.
+        if [ -s /gbos-xe.note ] && cmp -s /gbos-xe.note "$_xe_sys/module/xe/notes/.note.gnu.build-id"; then
+          GBOS_XE_COLOR=plane
+        fi ;;
+    esac
+  fi
+fi
+if [ "$GBOS_XE_COLOR" != vendor ]; then
+  DROP="$DROP|^ro.vendor.hwc.use_overlay_planes=|^vendor.hwc.drm.enable_color_pipeline=|^vendor.hwc.use_log_gamma_lut=|^vendor.hwc.drm.force_color_mode="
+  case "$GBOS_XE_COLOR" in plane|crtc) DROP="$DROP|^vendor.hwc.drm.ctm=" ;; esac
+fi
 # drm_hwcomposer logs at VERBOSE on every frame on i915 ("Missing optional LOG_GAMMA_LUT property, falling back to
 # GAMMA_LUT": 5,745 lines in two minutes on the Latitude 7320, the largest logcat source). WARN keeps its real warnings,
 # which is what debugging the colour pipeline needs; DRMHWC_VERBOSE=1 in gbos.cfg keeps the vendor level.
@@ -1941,6 +1963,16 @@ DROP='^ro.boot.hypervisor.protected_vm.supported=|^ro.surface_flinger.has_wide_c
     echo "ro.surface_flinger.max_frame_buffer_acquired_buffers=2"
     echo "debug.sf.enable_gl_backpressure=0"
     echo "debug.sf.rounded_corner_opaque_optimization=true"
+  elif [ "$GBOS_XE_COLOR" != vendor ]; then
+    echo "ro.vendor.hwc.use_overlay_planes=true"
+    if [ "$GBOS_XE_COLOR" = plane ]; then
+      echo "vendor.hwc.drm.enable_color_pipeline=true"
+    else
+      echo "vendor.hwc.drm.enable_color_pipeline=false"
+    fi
+    echo "vendor.hwc.use_log_gamma_lut=false"
+    echo "vendor.hwc.drm.force_color_mode=0"
+    case "$GBOS_XE_COLOR" in plane|crtc) echo "vendor.hwc.drm.ctm=DRM_OR_IGNORE" ;; esac
   fi
   if [ -n "$DENSITY" ]; then echo "ro.sf.lcd_density=$DENSITY"; fi
   if [ -n "$DEVICE_MODEL" ]; then

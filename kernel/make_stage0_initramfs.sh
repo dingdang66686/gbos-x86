@@ -37,10 +37,14 @@ while read -r m; do
 done < "$LIST"
 [ $missing = 0 ] || { echo "$missing module(s) not in $MODROOT"; exit 1; }
 
+if [ -s "$MODROOT/lib/modules/$VER/gbos-82ma.sha256" ]; then
+  python3 "$ROOT/kernel/ci/stage-profile.py" "$MODROOT/lib/modules/$VER" "$DEST"
+else
 # the module metadata (depmod'ed) and the built-in list, so modprobe works in stage0
 for f in "$MODROOT/lib/modules/$VER"/modules.*; do
   [ -f "$f" ] && cp "$f" "$DEST/"
 done
 
+fi
 python3 "$ROOT/usb/make_initramfs.py" "$W" "$OUT"
 echo "initramfs: $OUT ($(stat -c %s "$OUT") bytes, $(find "$W" -name '*.ko' | wc -l) modules)"

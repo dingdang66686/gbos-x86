@@ -15,6 +15,13 @@
 #     which firmware files were missing.
 GBOS_FWPATH=/sys/module/firmware_class/parameters/path
 
+# The initramfs carries the expected signed modules and full-tree index hashes.
+gbos_tree_matches() {
+  if [ ! -e /gbos-82ma.sha256 ] && [ ! -e "$1/gbos-82ma.sha256" ]; then return 0; fi
+  [ -s /gbos-82ma.sha256 ] && cmp -s /gbos-82ma.sha256 "$1/gbos-82ma.sha256" &&
+    (cd "$1" && sha256sum -c /gbos-82ma.sha256 >/dev/null 2>&1)
+}
+
 gbos_modules_mount() {
   KVER=$(uname -r)
   grep -q " /lib/modules/$KVER " /proc/mounts 2>/dev/null && return 0
@@ -25,6 +32,10 @@ gbos_modules_mount() {
     MDIR="$G/modules/lib/modules/${KVER}+"
   fi
   if [ -n "$MDIR" ]; then
+    if ! gbos_tree_matches "$MDIR"; then
+      log "hwdetect: module profile mismatch, keeping the embedded drivers"
+      return 1
+    fi
     mkdir -p "/lib/modules/$KVER"
     mount --bind "$MDIR" "/lib/modules/$KVER" 2>/dev/null \
       && log "hwdetect: module tree $KVER ($(find /lib/modules/$KVER -name '*.ko' | wc -l) modules) bound from $MDIR" \
@@ -202,6 +213,30 @@ gbos_sdw_link_opts() {
   log "hwdetect: soundwire_intel sdw_link_skip_mask=4 (Latitude 7320 Detachable: link 2 has no codec)" >&2
 }
 
+# Optional 82MA profile. Keep explicit driver choices and all other machines intact.
+gbos_xe_82ma_opts() {
+  [ "${XE_82MA:-0}" = 1 ] && [ "${LOAD_I915:-auto}" = auto ] || return 0
+  case " ${MODOPTS:-} ${XE_PARAMS:-} " in
+    *" xe.force_probe="*|*" i915.force_probe="*|*" force_probe="*|*" blacklist=xe "*|*" blacklist=i915 "*) return 0 ;;
+  esac
+  _xe_sys=${GBOS_SYSFS_ROOT:-/sys}
+  _xe_dmi=$_xe_sys/class/dmi/id
+  _xe_pci=$_xe_sys/bus/pci/devices/0000:00:02.0
+  [ "$(cat "$_xe_dmi/sys_vendor" 2>/dev/null)" = LENOVO ] &&
+    [ "$(cat "$_xe_dmi/product_name" 2>/dev/null)" = 82MA ] &&
+    [ "$(cat "$_xe_pci/vendor" 2>/dev/null)" = 0x8086 ] &&
+    [ "$(cat "$_xe_pci/device" 2>/dev/null)" = 0x9a49 ] || return 0
+  _xe_dir=/lib/modules/$(uname -r)
+  if [ ! -s /gbos-82ma.sha256 ] ||
+     ! gbos_tree_matches "$_xe_dir" ||
+     ! grep -qi '^alias pci:v00008086d00009a49.* xe$' "$_xe_dir/modules.alias"; then
+    log "hwdetect: 82MA xe module or alias mismatch, keeping default probing" >&2
+    return 0
+  fi
+  printf '%s\n' 'options xe force_probe=9a49' 'blacklist i915'
+  log "hwdetect: 82MA verified profile xe for Intel 9a49" >&2
+}
+
 # MODOPTS="module.param=value ..." (gbos.cfg): configure module parameters generically via /etc/modprobe.d/
 # and /etc/modprobe.conf so that when modalias coldplug loads a driver for a detected device, the parameters
 # are applied naturally without hardcoding drivers or loading modules for hardware not present.
@@ -212,6 +247,7 @@ gbos_modopts() {
   gbos_tablet_switch_opts >> /etc/modprobe.d/gbos.conf
   gbos_button_array_opts >> /etc/modprobe.d/gbos.conf
   gbos_sdw_link_opts >> /etc/modprobe.d/gbos.conf
+  gbos_xe_82ma_opts >> /etc/modprobe.d/gbos.conf
 
   # Backward compatibility: map legacy XE_PARAMS to options xe ...
   if [ -n "$XE_PARAMS" ]; then

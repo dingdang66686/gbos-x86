@@ -33,9 +33,13 @@ for i in $(seq 0 15); do mknod -m 660 /dev/loop$i b 7 $i 2>/dev/null; done
 mkdir -p -m 0755 /dev/socket /dev/block /dev/pts /dev/dm-user /dev/mapper
 mknod -m 600 /dev/mapper/control c 10 236; mknod -m 600 /dev/device-mapper c 10 236
 
+# Register the normal HID report fixup before Android creates Bluetooth UHID devices.
+if [ -s /gbos-82ma.sha256 ]; then
+  modprobe hid-multitouch && log "hid-multitouch loaded" || log "hid-multitouch unavailable"
+fi
+
 # eMMC is the internal disk of many small laptops: its controller driver is a module (the NVMe driver is built in), so load it before
 # looking for the volume. Silent if there is no such controller; coldplug (hwdetect) would otherwise only load it after boot.
-modprobe hid-multitouch && log "hid-multitouch loaded" || log "hid-multitouch unavailable"
 modprobe -q sdhci-pci 2>/dev/null && log "sdhci-pci loaded (eMMC/SD controller)"
 # Realtek PCI card readers (Latitude 5300: rtsx_pci_sdmmc) are not sdhci: without this the SD card holding the image is invisible
 # here ("mmcblk missing"; Android reads the card fine once coldplug loads the same driver). Pulls in rtsx_pci as a dependency.
